@@ -13,5 +13,12 @@
   "item.bhc.yellow_heart_canister": "Yellow Heart Canister",
   "item.bhc.green_heart_canister": "Green Heart Canister",
   "item.bhc.blue_heart_canister": "Blue Heart Canister",
-  "item.bhc.soul_heart_canister": "Soul Heart Canister"
+  "item.bhc.soul_heart_canister": "Soul Heart Canister",
+  "item.bhc.relic_apple": "Relic Apple",
+  "item.bhc.wither_bone": "Wither Bone",
+  "item.bhc.red_heart_patch": "Red Health Patch",
+  "item.bhc.yellow_heart_patch": "Yellow Health Patch",
+  "item.bhc.green_heart_patch": "Green Health Patch",
+  "item.bhc.blue_heart_patch": "Blue Health Patch",
+  "item.bhc.soul_heart_crystal": "Soul Heart Crystal"
 }

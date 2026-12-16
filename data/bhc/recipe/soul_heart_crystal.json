@@ -1,0 +1,22 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "group": "bhc:soul_heart_crystal",
+  "key": {
+    "#": "minecraft:echo_shard",
+    "A": "minecraft:amethyst_shard",
+    "B": "bhc:blue_heart",
+    "G": "bhc:green_heart",
+    "R": "bhc:red_heart",
+    "Y": "bhc:yellow_heart"
+  },
+  "pattern": [
+    "#R#",
+    "YAG",
+    "#B#"
+  ],
+  "result": {
+    "count": 1,
+    "id": "bhc:soul_heart_crystal"
+  }
+}

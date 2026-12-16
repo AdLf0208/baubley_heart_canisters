@@ -1,0 +1,15 @@
+{
+  "type": "minecraft:crafting_shapeless",
+  "category": "misc",
+  "group": "bhc:green_heart_canister",
+  "ingredients": [
+    "bhc:yellow_heart_canister",
+    "bhc:green_heart",
+    "#c:nether_stars",
+    "minecraft:shulker_shell"
+  ],
+  "result": {
+    "count": 1,
+    "id": "bhc:green_heart_canister"
+  }
+}

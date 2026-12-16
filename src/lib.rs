@@ -22,19 +22,22 @@
 use std::sync::{Arc, Mutex, PoisonError};
 
 use mod_api::{
-    self, AttributeModifier, AttributeOperation, ClientHost, Config as ModConfig, ConfigFile,
-    ConfigKind, ConfigLoadingEvent, ConfigReloadingEvent, GameMode, GameRuleValue, Hooks, Host,
-    HostSide, Identifier, ItemKey, ItemPart, ItemStack, LevelReadError,
-    LivingEntityUseItemFinishEvent, LootDropsEvent, MobCategory, ModifierLifetime, PlayerRef,
-    PlayerTickPostEvent, RandomSource, RegisterConfigsEvent, Registrar, RegistrationContext,
-    ServerHost, UseAnimation, UseAnimationEvent, UseDurationEvent,
+    self, ActiveEffect, AttributeModifier, AttributeOperation, ClientHost, Config as ModConfig,
+    ConfigFile, ConfigKind, ConfigLoadingEvent, ConfigReloadingEvent, EquipmentSlot, GameMode,
+    GameRuleValue, Hand, Hooks, Host, HostSide, Identifier, InteractionResult, ItemKey, ItemPart,
+    ItemStack, LevelReadError, LivingEntityUseItemFinishEvent, LootDropsEvent, MobCategory,
+    ModifierLifetime, PlayerRef, PlayerTickPostEvent, RandomSource, RegisterConfigsEvent,
+    Registrar, RegistrationContext, ServerHost, UseAnimation, UseAnimationEvent, UseDurationEvent,
+    UseItemEvent,
 };
 
 pub mod runtime;
 
 use runtime::{
-    CONFIG_FILE, Carried, HEALTH_MODIFIER_ID, MiniHeart, PlayerMode, ServerConfig, format_config,
-    heart_drops, heart_use_duration, next_health, parse_config, use_heart,
+    CONFIG_FILE, Carried, HEALTH_MODIFIER_ID, MiniHeart, PlayerMode, RELIC_APPLE_ITEM,
+    RELIC_EFFECT_TICKS, RELIC_EFFECTS, RELIC_USE_TICKS, ServerConfig, extra_drops, format_config,
+    heart_drops, heart_use_duration, next_health, parse_config, patch_item_id,
+    starting_health_base, use_heart, use_patch, use_relic_apple,
 };
 
 /// The attribute the canisters raise (`HealthModifier.java:19,171`).
@@ -99,6 +102,22 @@ impl Hooks for Mod {
                 },
             );
         }
+        // The relic apple is eaten like a miniature heart but on vanilla's
+        // 32-tick food duration, with no config switch (upstream's always-edible
+        // food; `ItemRelicApple`/`BaseItem(20, 0.8f)`).
+        let relic_apple = r.item_key(RELIC_APPLE_ITEM);
+        r.item_part(relic_apple, RelicApplePart);
+        // One instant-use Part per heart patch (`ItemHeartPatch.use`).
+        for heart in MiniHeart::ALL {
+            let patch = r.item_key(patch_item_id(heart));
+            r.item_part(
+                patch,
+                PatchPart {
+                    heart,
+                    state: Arc::clone(&self.state),
+                },
+            );
+        }
     }
 
     /// The server settings live in `config/bhc.conf`, upstream's path
@@ -153,9 +172,12 @@ impl Hooks for Mod {
             return;
         }
         let stack = event.stack;
-        let Some(heart) = MiniHeart::from_item(&stack.item().id(&*host)) else {
+        let item_id = stack.item().id(&*host);
+        let heart = MiniHeart::from_item(&item_id);
+        let relic_apple = item_id == RELIC_APPLE_ITEM;
+        if heart.is_none() && !relic_apple {
             return;
-        };
+        }
         let Some(player) = host.players().acting_player() else {
             return;
         };
@@ -169,9 +191,36 @@ impl Hooks for Mod {
         } else {
             PlayerMode::Other
         };
-        let Some(outcome) = use_heart(heart, health, max_health, mode, &self.config()) else {
+        if let Some(heart) = heart {
+            let Some(outcome) = use_heart(heart, health, max_health, mode, &self.config()) else {
+                return;
+            };
+            if (outcome.health - health).abs() > f32::EPSILON {
+                living.set_health(host, outcome.health);
+            }
+            if outcome.consume {
+                *event.result = one_less(stack);
+            }
             return;
-        };
+        }
+        // `ItemRelicApple.finishUsingItem`: `eat()` first (its food half
+        // feeds below; the shrink unless creative), then Resistance /
+        // Strength / Haste for 1200 ticks at amplifier 1, then `heal(20)`.
+        // The apple stays a plain item whose effects this hook owns (the
+        // miniature-heart shape), so `eat()`'s nutrition/saturation are
+        // applied explicitly through `player_feed` rather than a food
+        // component the vanilla path would also fire.
+        let outcome = use_relic_apple(health, max_health, mode);
+        // `eat()`'s food half: nutrition 20 at saturation modifier 0.8
+        // (`BaseItem(20, 0.8f)`), before the effects and the heal.
+        let _ = player.feed(host, outcome.nutrition, outcome.saturation_modifier);
+        for (effect_id, amplifier) in RELIC_EFFECTS {
+            if let Some(key) = host.effect_key(effect_id) {
+                let effect =
+                    ActiveEffect::new(key, RELIC_EFFECT_TICKS, amplifier, false, true, true);
+                let _ = living.add_effect(host, &effect);
+            }
+        }
         if (outcome.health - health).abs() > f32::EPSILON {
             living.set_health(host, outcome.health);
         }
@@ -211,17 +260,30 @@ impl Hooks for Mod {
             .and_then(|dead| dead.classification(&*host))
             .map_or("", category_name);
         let drawn = level.with_random(&mut *host, |random| {
-            heart_drops(kind, category, &config, || {
-                u32::try_from(random.next_int_bound(100).unwrap_or(0)).unwrap_or(0)
-            })
+            let mut next_percent =
+                || u32::try_from(random.next_int_bound(100).unwrap_or(0)).unwrap_or(0);
+            let hearts = heart_drops(kind, category, &config, &mut next_percent);
+            // `DropHandler.onEntityDrop`'s extra drops ride the same death:
+            // a wither skeleton's wither bone and a warden's echo shard,
+            // each one stack, rolled after the heart table from the same
+            // level random. (Upstream spawns them beside the event's drops;
+            // here they join `event.drops`, under the same mob_drops config
+            // and world-rule gates the heart table already honours.)
+            let extras = extra_drops(kind, &config, &mut next_percent);
+            (hearts, extras)
         });
-        let Some(drops) = drawn else {
+        let Some((drops, extras)) = drawn else {
             return;
         };
         event.drops.extend(
             drops
                 .into_iter()
                 .filter_map(|drop| item_stack(&*host, drop.heart.item_id(), drop.count)),
+        );
+        event.drops.extend(
+            extras
+                .into_iter()
+                .filter_map(|drop| item_stack(&*host, drop.item, drop.count)),
         );
     }
 }
@@ -247,6 +309,86 @@ impl ItemPart for MiniHeartPart {
     /// `Item.getUseAnimation`: the first-person eat pose (`UseAnim.EAT`).
     fn use_animation(&self, _host: &dyn ClientHost, event: &mut UseAnimationEvent<'_>) {
         *event.animation = UseAnimation::Eat;
+    }
+}
+
+/// The relic apple's food chew and eat pose. Upstream's apple carries a
+/// `food` component (`BaseItem(20, 0.8f)`, always edible), so vanilla's
+/// default food duration (32 ticks) and eat animation apply; unlike the
+/// miniature hearts there is no `heart_eating` switch for it. One Part
+/// carries both, as the hearts' does.
+struct RelicApplePart;
+
+#[mod_api::horizon_part]
+impl ItemPart for RelicApplePart {
+    /// Vanilla food `getUseDuration`: 32 ticks.
+    fn use_duration(&self, _host: &dyn Host, event: &mut UseDurationEvent<'_>) {
+        event.duration = RELIC_USE_TICKS;
+    }
+
+    /// The food component's eat animation (`UseAnim.EAT`).
+    fn use_animation(&self, _host: &dyn ClientHost, event: &mut UseAnimationEvent<'_>) {
+        *event.animation = UseAnimation::Eat;
+    }
+}
+
+/// One heart patch's instant use (`ItemHeartPatch.use`): heal the tier amount
+/// at once, take one damage, start the item cooldown, and break at the
+/// patch's durability unless creative. Server-side only; the client answer
+/// stays None so no prediction runs ahead of the authoritative write.
+struct PatchPart {
+    heart: MiniHeart,
+    state: Shared,
+}
+
+#[mod_api::horizon_part]
+impl ItemPart for PatchPart {
+    fn use_item(&self, host: HostSide, event: &mut UseItemEvent<'_>) -> Option<InteractionResult> {
+        let HostSide::Server(host) = host else {
+            return None;
+        };
+        let player = host.player(event.player)?;
+        let living = host.living(player.entity())?;
+        let group = host.item_cooldown_group(event.stack);
+        let on_cooldown = player.has_item_cooldown(&*host, &group).unwrap_or(false);
+        let max_health = living.max_health(&*host).unwrap_or(20.0);
+        let health = living.health(&*host).unwrap_or(max_health);
+        let mode = if player.game_mode(&*host) == Some(GameMode::Creative) {
+            PlayerMode::Creative
+        } else {
+            PlayerMode::Other
+        };
+        let damage = event.stack.damage();
+        let config = lock(&self.state).config();
+        let outcome = use_patch(
+            self.heart,
+            health,
+            max_health,
+            mode,
+            damage,
+            on_cooldown,
+            &config,
+        )?;
+        if (outcome.health - health).abs() > f32::EPSILON {
+            living.set_health(host, outcome.health);
+        }
+        let _ = player.set_item_cooldown(host, &group, outcome.cooldown_ticks);
+        let slot = match event.hand {
+            Hand::Main => EquipmentSlot::MainHand,
+            Hand::Off => EquipmentSlot::OffHand,
+        };
+        if outcome.breaks {
+            if living.set_equipment(host, slot, None).is_err() {
+                return None;
+            }
+        } else {
+            let mut next = event.stack.clone();
+            next.set_damage(damage.saturating_add(1));
+            if living.set_equipment(host, slot, Some(next)).is_err() {
+                return None;
+            }
+        }
+        Some(InteractionResult::SuccessServer)
     }
 }
 
@@ -277,6 +419,18 @@ fn apply_health(
     let Some(living) = host.living(player.entity()) else {
         return;
     };
+    // The starting-health tweak (`StartingHealthHandler`): while enabled,
+    // the `MAX_HEALTH` base is the configured value — written here, before
+    // the bonus modifier is read, so effective max is base + bonus. Upstream
+    // writes on join only; this port re-checks every tick and writes only
+    // when the base differs, which covers joins and config reloads alike
+    // and never touches the base while the tweak is off (a base installed
+    // earlier stays saved, as upstream's does).
+    if let Some(base) = starting_health_base(config)
+        && living.attribute_base(&*host, MAX_HEALTH) != Some(base)
+    {
+        let _ = living.set_attribute_base(host, MAX_HEALTH, base);
+    }
     let Some(old_max) = living.attribute_value(&*host, MAX_HEALTH) else {
         return;
     };

@@ -1,0 +1,19 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "equipment",
+  "group": "bhc:yellow_heart_patch",
+  "key": {
+    "W": "#minecraft:wool",
+    "S": "#c:strings",
+    "H": "bhc:yellow_heart"
+  },
+  "pattern": [
+    " W ",
+    "SHS",
+    " W "
+  ],
+  "result": {
+    "count": 1,
+    "id": "bhc:yellow_heart_patch"
+  }
+}

@@ -5,8 +5,8 @@
 # (`ports/_shared/launcher-e2e.md`), so `GAME` must name a game built with it and
 # `CONTROL_GAME` the same Nightly *without* it:
 #
-#   ports/tools/launcher-game.sh build bhc
-#   eval "$(ports/tools/launcher-game.sh env bhc)"
+#   ports/tools/gh-slice.sh prepare (hosted) bhc
+#   eval "$(ports/tools/hosted workflow env (gh-slice.sh) bhc)"
 #   ports/tools/build-slot.sh run --job e2e-bhc --port ports/bhc --step e2e -- \
 #       bash ports/bhc/tools/e2e.sh
 #
@@ -24,6 +24,10 @@
 #   2b. the world's `mob_drops` rule is honoured: with it off the same zombie
 #      death adds no heart, with it on it adds the configured hearts again (the
 #      engine clears the loot table but still dispatches `loot_drops`);
+#   2c. the extra drops: wither skeletons roll `bone_drop_rate` for one
+#      `bhc:wither_bone`, wardens roll `echo_shard_drop_rate` for one echo
+#      shard — exactly one each at rate 1.0, neither for a zombie, neither
+#      at rate 0 (0.2.7);
 #   3. the carried `canister` recipe crafts exactly one `bhc:canister` from
 #      4 iron + 1 bone, consumes them, and the crafted *empty* canister adds no
 #      health (it is upstream's ingredient, not a heart canister); a heart in
@@ -41,7 +45,21 @@
 #   5. the heart table: a creative use keeps the heart, a survival red heart at
 #      16/40 heals exactly 20 and is consumed, a stick heals nothing, a
 #      full-health survival use still consumes one, and max health never rises
-#      from eating (slice 3).
+#      from eating (slice 3);
+#   6. the relic apple (0.2.5): at 16/40 in survival it heals exactly 20, is
+#      consumed, leaves max health unchanged and applies Resistance II +
+#      Strength II + Haste II (1200 ticks, amplifier 1, read back through
+#      `ctl effects`); a stick after `effect clear` heals nothing and applies
+#      nothing; a creative use keeps the apple; its food component also
+#      restores nutrition 20 / saturation (modifier 0.8) on eat (0.2.10);
+#   7. the starting-health base tweak: rewriting bhc.conf with
+#      `allow_starting_health_tweaks = true` + `starting_health = 30` sets the
+#      MAX_HEALTH base to 30 (parsed back through `/attribute … base get`),
+#      canisters add on top (50 with 12 red), clearing them leaves 30, and
+#      switching the tweak off leaves the saved base at 30;
+#   8. the heart patches: instant heal by tier amount with +1 damage per use
+#      (held damage/max_damage read back), the item cooldown blocks an
+#      immediate reuse, and a red patch breaks on its 20th use (durability).
 #
 # MODE=control launches `CONTROL_GAME` (the same Nightly, no package) and runs
 # the same item and drop assertions; they must fail there, so the run ends
@@ -51,13 +69,17 @@
 # assertion is alive.
 set -euo pipefail
 
-CLONE=${CAMPAIGN_ROOT:-$(cd "$(dirname "$0")/../../.." && pwd)}
-PORT=$CLONE/ports/bhc
+CLONE=${CLONE:-$(cd "$(dirname "$0")/.." && pwd)}
+# Hosted (gh-slice) checkouts are flat: the port root is this script's parent
+# directory. The campaign layout keeps the same shape (ports/bhc/tools/..), so
+# prefer the script-relative port and fall back to the campaign path.
+PORT=${PORT:-$(cd "$(dirname "$0")/.." && pwd)}
+[ -f "$PORT/horizon-mod.toml" ] || PORT=${PORT:-$CLONE}
 # The launcher exports the ctl beside the game; the campaign's shared ctl at the
 # retired pin is only a fallback for a hand-run.
-CTL=${CTL:-$CLONE/ports/_shared/bin/horizon-1d63e0a5/horizon-ctl}
+CTL=${CTL:-$CLONE/ports/_shared/bin/horizon-11cd443/horizon-ctl}
 GAME=${GAME:-$PORT/target/horizon-cargo/fast/horizon-client}
-CONTROL_GAME=${CONTROL_GAME:-$CLONE/ports/_shared/bin/horizon-1d63e0a5/horizon-client}
+CONTROL_GAME=${CONTROL_GAME:-$CLONE/ports/_shared/bin/horizon-11cd443/horizon-client}
 RES=${RES:-${HORIZON_RES:-$HOME/.local/horizon-client/26.3}}
 SOCK=${SOCK:-/tmp/opencode/bhc-e2e.sock}
 E2E_TMP=${E2E_TMP:-/tmp/opencode}
@@ -152,8 +174,31 @@ expect_rule() {
         || fail "gamerule $1 read back '${got:-nothing}' from [$reply], expected $2"
     echo "gamerule $1 = $got"
 }
+# Rewrite bhc.conf with the extra-drop rates set (the config service reloads
+# it within a tick or so); everything else keeps the top-of-script values.
+write_config_with_rates() {
+    cat > "$SCRATCH/config/bhc.conf" <<EOF
+heart_stack_size = 10
+mob_drops = true
+heart_drop_amount = 2
+red_heart_drop_chance = 1.0
+yellow_heart_drop_chance = 1.0
+green_heart_drop_chance = 1.0
+blue_heart_drop_chance = 1.0
+heart_eating = true
+red_heart_heal = 20
+yellow_heart_heal = 40
+green_heart_heal = 60
+blue_heart_heal = 80
+bone_drop_rate = $1
+echo_shard_drop_rate = $2
+EOF
+}
 # `ctl effects` reports the local player's live health (`allthetweaks` e2e).
 health() { ctl effects | jq -r '.health'; }
+# Active-effect counts/fields from `ctl effects` (`.effects.active[]`, short ids).
+effect_count() { ctl effects | jq -r --arg e "$1" '[.effects.active[] | select(.id == $e)] | length'; }
+effect_field() { ctl effects | jq -r --arg e "$1" --arg f "$2" '[.effects.active[] | select(.id == $e) | .[$f]] | first // "missing"'; }
 item_count() { ctl inventory | jq -r --arg i "$1" '.counts[$i] // 0'; }
 # How many of ITEM one slot group of the container at X Y Z holds.
 container_item() {
@@ -292,7 +337,7 @@ launch() { # launch WORLD [GAME]
 # and the zombie drops nothing, so the identical assertions fail.
 item_and_drop_leg() {
     say "every content item id is giveable, and an unknown id is refused"
-    ITEMS="bhc:canister bhc:red_heart bhc:yellow_heart bhc:green_heart bhc:blue_heart bhc:red_heart_melted bhc:yellow_heart_melted bhc:green_heart_melted bhc:blue_heart_melted bhc:red_heart_canister bhc:yellow_heart_canister bhc:green_heart_canister bhc:blue_heart_canister bhc:soul_heart_canister"
+    ITEMS="bhc:canister bhc:red_heart bhc:yellow_heart bhc:green_heart bhc:blue_heart bhc:red_heart_melted bhc:yellow_heart_melted bhc:green_heart_melted bhc:blue_heart_melted bhc:red_heart_canister bhc:yellow_heart_canister bhc:green_heart_canister bhc:blue_heart_canister bhc:soul_heart_canister bhc:relic_apple bhc:wither_bone bhc:red_heart_patch bhc:yellow_heart_patch bhc:green_heart_patch bhc:blue_heart_patch bhc:soul_heart_crystal"
     for item in $ITEMS; do
         ctl give "$item" 1 >/dev/null || fail "the package did not provide $item"
     done
@@ -403,6 +448,67 @@ game_rule_leg() {
     clear_items
 }
 
+# The extra drops (`DropHandler.onEntityDrop`, 0.2.7): a wither skeleton rolls
+# `bone_drop_rate` for one `bhc:wither_bone`, a warden rolls
+# `echo_shard_drop_rate` for one `minecraft:echo_shard` — both beside the heart
+# table in the same `loot_drops` call. At rate 1.0 each source kill must yield
+# exactly one; a zombie (neither source) yields neither; at rate 0 neither
+# source yields its extra. Rates are forced by rewriting bhc.conf (reload).
+extra_drops_leg() {
+    say "extra drops: wither bone and echo shard at rate 1.0, neither at rate 0"
+    write_config_with_rates 1.0 1.0
+    ctl wait 30
+    clear_items
+    ctl command "summon minecraft:wither_skeleton 2 64 2" >/dev/null || fail "cannot summon the wither skeleton"
+    ctl wait 3
+    ctl command "kill @e[type=minecraft:wither_skeleton]" >/dev/null || fail "cannot kill the wither skeleton"
+    ctl wait 5
+    bones=$(ground_item bhc:wither_bone)
+    echo "wither skeleton at bone_drop_rate=1.0: dropped $bones bhc:wither_bone (expected 1)"
+    [ "$bones" -eq 1 ] || fail "the wither skeleton dropped $bones bhc:wither_bone at rate 1.0, expected exactly 1"
+    clear_items
+    ctl command "summon minecraft:zombie 2 64 2" >/dev/null || fail "cannot summon the zombie"
+    ctl wait 3
+    ctl command "kill @e[type=minecraft:zombie]" >/dev/null || fail "cannot kill the zombie"
+    ctl wait 3
+    zbones=$(ground_item bhc:wither_bone)
+    zshards=$(ground_item minecraft:echo_shard)
+    echo "zombie control at rates 1.0: dropped $zbones wither bone and $zshards echo shard (expected 0 and 0)"
+    [ "$zbones" -eq 0 ] || fail "the zombie dropped $zbones bhc:wither_bone, but it is not a source"
+    [ "$zshards" -eq 0 ] || fail "the zombie dropped $zshards echo shard, but it is not a warden"
+    clear_items
+    ctl command "summon minecraft:warden 2 64 2" >/dev/null || fail "cannot summon the warden"
+    ctl wait 3
+    ctl command "kill @e[type=minecraft:warden]" >/dev/null || fail "cannot kill the warden"
+    ctl wait 5
+    shards=$(ground_item minecraft:echo_shard)
+    whearts=$(ground_item bhc:red_heart)
+    echo "warden at echo_shard_drop_rate=1.0: dropped $shards echo shard and $whearts red hearts (expected 1 and 2)"
+    [ "$shards" -eq 1 ] || fail "the warden dropped $shards echo shard at rate 1.0, expected exactly 1"
+    [ "$whearts" -eq 2 ] || fail "the warden's heart table changed beside the extra drop: $whearts red hearts"
+    write_config_with_rates 0.0 0.0
+    ctl wait 30
+    clear_items
+    ctl command "summon minecraft:wither_skeleton 2 64 2" >/dev/null || fail "cannot summon the wither skeleton"
+    ctl wait 3
+    ctl command "kill @e[type=minecraft:wither_skeleton]" >/dev/null || fail "cannot kill the wither skeleton"
+    ctl wait 5
+    bones0=$(ground_item bhc:wither_bone)
+    echo "wither skeleton at bone_drop_rate=0.0: dropped $bones0 bhc:wither_bone (expected 0)"
+    [ "$bones0" -eq 0 ] || fail "the wither skeleton dropped $bones0 bhc:wither_bone at rate 0.0"
+    clear_items
+    ctl command "summon minecraft:warden 2 64 2" >/dev/null || fail "cannot summon the warden"
+    ctl wait 3
+    ctl command "kill @e[type=minecraft:warden]" >/dev/null || fail "cannot kill the warden"
+    ctl wait 5
+    shards0=$(ground_item minecraft:echo_shard)
+    echo "warden at echo_shard_drop_rate=0.0: dropped $shards0 echo shard (expected 0)"
+    [ "$shards0" -eq 0 ] || fail "the warden dropped $shards0 echo shard at rate 0.0"
+    write_config_with_rates 0.18 0.5
+    ctl wait 10
+    clear_items
+}
+
 # The melted-heart chain's furnace half: each carried smelting recipe, at its
 # own cookingtime (the jar's 100/200/300/400 ticks, `data/bhc/recipe/
 # *_heart_melted_from_smelting.json`). One furnace is reused, replaced before
@@ -484,6 +590,8 @@ if [ "$SELFTEST" = 1 ]; then
     exit 1
 fi
 game_rule_leg
+
+extra_drops_leg
 
 smelt_leg
 
@@ -622,4 +730,229 @@ expect_current_health 40 "full health heals nothing"
     || fail "a full-health survival use did not consume the last heart"
 echo "full-health: the last red heart was consumed at 40/40"
 
-echo "PASS: all fourteen item ids are giveable and an unknown one is refused, a zombie dropped 2 configured red hearts, a cow dropped none and a warden dropped 2 red + 2 yellow + 2 blue, with gamerule mob_drops=false the same zombie death added no heart and with it true it added 2 again, one red heart smelted into one bhc:red_heart_melted at 100 ticks (not before, input consumed) and the other three tiers at their own 200/300/400 ticks while a stick made nothing, the carried recipe crafted one canister from 4 iron + 1 bone and consumed them while the empty canister added no health, every heart recipe crafted one heart from eight of its melted hearts plus any c:hearts heart (seven crafted nothing) and all six tier recipes traded nine lower melted hearts for one higher and one higher for nine lower, 1 red 22, 2 red 24, +blue 26, -blue 24, 12 red capped at 40, clear 20, 24 survived respawn + relaunch, a red heart healed exactly 20 (16 -> 36) and was consumed, a stick healed nothing, creative kept its heart, and a full-health survival use still consumed one; max health never rose from eating"
+# Relic apple (0.2.5): upstream `ItemRelicApple.finishUsingItem` (1.5.0 jar,
+# bytecode): server-side `eat()` (consume unless creative), then
+# DAMAGE_RESISTANCE / DAMAGE_BOOST / DIG_SPEED each 1200 ticks at amplifier 1
+# (level II), then heal(20). At 16/40 in survival the heal is exactly +20 and
+# max health never moves; the three effects must read back from `ctl effects`
+# at amplifier 1 with ~1200 ticks left. A stick after `effect clear` is the
+# differential: no heal, no effects.
+say "relic apple: heals exactly 20, consumes one in survival, applies Resistance/Strength/Haste II for 1200 ticks"
+ctl command "effect clear @s" >/dev/null
+ctl wait 4
+for eff in resistance strength haste; do
+    [ "$(effect_count "$eff")" -eq 0 ] || fail "effect $eff present before eating the relic apple"
+done
+ctl give bhc:relic_apple 2 >/dev/null || fail "cannot give the relic apples"
+ctl wait 4
+select_item bhc:relic_apple
+[ "$(item_count bhc:relic_apple)" -eq 2 ] || fail "expected 2 relic apples before eating"
+hit
+hit
+hit
+hit
+expect_current_health 16 "damaged to 16 before the relic apple"
+use_held
+expect_current_health 36 "relic apple heals 20 (16 -> 36)"
+[ "$(item_count bhc:relic_apple)" -eq 1 ] || fail "a survival relic-apple use did not consume one apple"
+expect_health 40 "max health unchanged by the relic apple"
+echo "effects after eating: $(ctl effects | jq -c '.effects.active')"
+for eff in resistance strength haste; do
+    [ "$(effect_count "$eff")" -eq 1 ] || fail "expected one active $eff after the relic apple, got $(effect_count "$eff")"
+    amp=$(effect_field "$eff" amplifier)
+    [ "$amp" = "1" ] || fail "$eff amplifier is $amp, expected 1 (level II)"
+    dur=$(effect_field "$eff" duration)
+    case "$dur" in ''|*[!0-9-]*) fail "$eff duration unreadable: $dur";; esac
+    [ "$dur" -gt 900 ] || fail "$eff duration is $dur ticks, expected ~1200 right after eating"
+    echo "effect: $eff amplifier $amp duration $dur"
+done
+
+say "relic apple: a stick after clearing effects heals nothing and applies nothing"
+ctl command "effect clear @s" >/dev/null
+ctl wait 4
+hit
+hit
+expect_current_health 24 "damaged to 24 before the stick control"
+ctl give minecraft:stick 1 >/dev/null || fail "cannot give the stick"
+ctl wait 4
+select_item minecraft:stick
+use_held
+expect_current_health 24 "a stick heals nothing after the relic apple"
+[ "$(item_count bhc:relic_apple)" -eq 1 ] || fail "the stick use disturbed the relic apple count"
+for eff in resistance strength haste; do
+    [ "$(effect_count "$eff")" -eq 0 ] || fail "the stick use applied $eff"
+done
+clear_item minecraft:stick
+
+say "relic apple: a creative use keeps the apple"
+heal_full
+expect_current_health 40 "topped up before the creative relic apple"
+ctl command "gamemode creative" >/dev/null
+ctl wait 4
+select_item bhc:relic_apple
+use_held
+expect_current_health 40 "creative full health unchanged by the relic apple"
+[ "$(item_count bhc:relic_apple)" -eq 1 ] || fail "a creative relic-apple use consumed the apple"
+echo "creative: relic apple count stayed 1"
+
+# Relic food (0.2.10, path (b) fallback): upstream's apple is a food item
+# (`BaseItem(20, 0.8f)`: nutrition 20, saturation modifier 0.8, always
+# edible) and `finishUsingItem` starts with `LivingEntity.eat(...)`. The
+# port calls the pin's `player_feed` from the same finish hook. Drain food
+# and saturation with the hunger effect (the aquaculture precedent), then
+# eat: food must return to exactly 20 and saturation to the 20 cap
+# (0 + 20×0.8×2 = 32, clamped to the food level).
+say "relic apple food: eating restores food 20 and saturation to the cap"
+food_now() { ctl state | jq -r '.player.food'; }
+sat_now() { ctl state | jq -r '.player.saturation'; }
+ctl command "gamemode survival" >/dev/null
+ctl wait 4
+ctl command "difficulty normal" >/dev/null
+ctl command "effect clear @s" >/dev/null
+ctl command "effect give @s minecraft:hunger 30 255" >/dev/null
+for _ in $(seq 1 80); do
+    [ "$(food_now)" -le 14 ] && break
+    ctl wait 5
+done
+ctl command "effect clear @s" >/dev/null
+for _ in $(seq 1 40); do
+    awk -v s="$(sat_now)" 'BEGIN { exit !(s <= 0.001) }' && break
+    ctl wait 5
+done
+ctl wait 20
+before_food=$(food_now)
+echo "drained: food $before_food saturation $(sat_now)"
+awk -v f="$before_food" 'BEGIN { exit !(f <= 14) }' \
+    || fail "the hunger drain left food $before_food, expected at most 14 before eating"
+ctl give bhc:relic_apple 1 >/dev/null || fail "cannot give the relic apple"
+ctl wait 4
+select_item bhc:relic_apple
+use_held
+after_food=$(food_now)
+after_sat=$(sat_now)
+echo "after eating: food $after_food saturation $after_sat"
+[ "$after_food" = "20" ] || fail "food after the relic apple is $after_food, expected exactly 20"
+awk -v s="$after_sat" 'BEGIN { exit !(s >= 19.9 && s <= 20.001) }' \
+    || fail "saturation after the relic apple is $after_sat, expected the 20 cap"
+
+# Starting-health base tweak (0.2.6, path (a)): upstream
+# `StartingHealthHandler.setStartingHealth` sets MAX_HEALTH's base value to
+# `startingHealth` on join when `allowStartingHealthTweaks` is on (default
+# off, 20). The pin has `LivingRef::set_attribute_base`, so the port applies
+# the configured base from `player_tick_post` while the tweak is enabled.
+# This leg rewrites bhc.conf mid-run (the config service reloads it): with
+# 12 red canisters still carried (+20), base 30 must read back as base 30 and
+# effective max 50; clearing the canisters leaves the base alone at 30; and
+# switching the tweak back off leaves the saved base at 30 (upstream writes
+# on join only — it never restores 20).
+say "starting health: base 30 from config, canisters add on top, base persists when the tweak goes off"
+ctl command "gamemode survival" >/dev/null
+ctl wait 4
+expect_health 40 "starting-health leg baseline (tweak still off, 12 red canisters)"
+base_value() {
+    ctl command "attribute @s minecraft:max_health base get" \
+        | jq -r '.chat | join(" ")' \
+        | grep -oE 'is -?[0-9]+(\.[0-9]+)?' | head -1 | awk '{print $2}' | cut -d. -f1
+}
+cat > "$SCRATCH/config/bhc.conf" <<'EOF'
+heart_stack_size = 10
+mob_drops = true
+heart_drop_amount = 2
+red_heart_drop_chance = 1.0
+yellow_heart_drop_chance = 1.0
+green_heart_drop_chance = 1.0
+blue_heart_drop_chance = 1.0
+heart_eating = true
+red_heart_heal = 20
+yellow_heart_heal = 40
+green_heart_heal = 60
+blue_heart_heal = 80
+allow_starting_health_tweaks = true
+starting_health = 30
+EOF
+ctl wait 30
+expect_health 50 "starting-health base 30 plus 12 red canisters (+20) at effective max 50"
+got_base=$(base_value)
+[ "$got_base" = "30" ] || fail "max_health base read back ${got_base:-nothing}, expected the configured 30"
+echo "max health base $got_base (starting_health = 30 from config)"
+clear_item "$RED"
+expect_health 30 "base alone after clearing the canisters"
+cat > "$SCRATCH/config/bhc.conf" <<'EOF'
+heart_stack_size = 10
+mob_drops = true
+heart_drop_amount = 2
+red_heart_drop_chance = 1.0
+yellow_heart_drop_chance = 1.0
+green_heart_drop_chance = 1.0
+blue_heart_drop_chance = 1.0
+heart_eating = true
+red_heart_heal = 20
+yellow_heart_heal = 40
+green_heart_heal = 60
+blue_heart_heal = 80
+allow_starting_health_tweaks = false
+starting_health = 30
+EOF
+ctl wait 30
+expect_health 30 "saved base persists at 30 with the tweak off again"
+got_base=$(base_value)
+[ "$got_base" = "30" ] || fail "max_health base after switching the tweak off read back ${got_base:-nothing}, expected the persisted 30"
+
+# Heart patches (0.2.8): instant use — heal the tier amount, +1 damage, the
+# item cooldown blocks an immediate second use, and the 20th red use breaks
+# the patch (durability 20, red_patch_cooldown forced to 0 for the spam).
+# Held damage/max_damage read back through `ctl inventory`'s `.held`.
+say "heart patches: blue heals 20 at once and takes 1 damage, cooldown blocks a second use, red breaks at 20 uses"
+held_damage() { ctl inventory | jq -r '.held.damage // 0'; }
+held_max_damage() { ctl inventory | jq -r '.held.max_damage // 0'; }
+ctl command "gamemode survival" >/dev/null
+ctl wait 4
+# The relic apple's Resistance II is still running and would soften the
+# measurement hits; clear it so each instant_damage hit is exactly 6.
+ctl command "effect clear @s" >/dev/null
+ctl wait 4
+heal_full
+expect_current_health 30 "patch leg baseline full at base 30"
+hit
+hit
+expect_current_health 18 "damaged to 18 before the blue patch"
+ctl give bhc:blue_heart_patch 1 >/dev/null || fail "cannot give the blue patch"
+ctl wait 4
+select_item bhc:blue_heart_patch
+echo "held blue patch: $(ctl inventory | jq -c '.held')"
+[ "$(held_damage)" -eq 0 ] || fail "a fresh blue patch already carries damage"
+[ "$(held_max_damage)" -eq 50 ] || fail "blue patch max_damage is $(held_max_damage), expected its durability 50"
+use_held
+expect_current_health 30 "blue patch heals 20 clamped (18 -> 30)"
+[ "$(held_damage)" -eq 1 ] || fail "the blue patch took $(held_damage) damage, expected exactly 1"
+echo "blue patch: healed 20 clamped, held damage 1 of 50"
+ctl use-item --hold 0.4 >/dev/null 2>&1 || true
+ctl wait 6
+expect_current_health 30 "on-cooldown second blue use heals nothing (already full)"
+[ "$(held_damage)" -eq 1 ] || fail "the on-cooldown use damaged the patch to $(held_damage), expected still 1"
+echo "cooldown: second immediate use left damage at 1"
+clear_item bhc:blue_heart_patch
+cat > "$SCRATCH/config/bhc.conf" <<'EOF'
+red_patch_cooldown = 0
+EOF
+ctl wait 30
+ctl give bhc:red_heart_patch 1 >/dev/null || fail "cannot give the red patch"
+ctl wait 4
+select_item bhc:red_heart_patch
+[ "$(held_max_damage)" -eq 20 ] || fail "red patch max_damage is $(held_max_damage), expected its durability 20"
+# Taps, not holds: at cooldown 0 a held right-click re-fires the instant use
+# several times per hold (measured: 9 damage after one 1.7 s hold).
+for i in $(seq 1 19); do
+    ctl use-item >/dev/null 2>&1 || fail "cannot tap-use the red patch (use $i)"
+    ctl wait 3
+    got_dmg=$(held_damage)
+    [ "$got_dmg" -eq "$i" ] || fail "red patch after use $i carries damage $got_dmg, expected $i"
+done
+echo "red patch: damage 19 after 19 uses at cooldown 0"
+ctl use-item >/dev/null 2>&1 || fail "cannot tap-use the red patch (use 20)"
+ctl wait 6
+[ "$(item_count bhc:red_heart_patch)" -eq 0 ] \
+    || fail "the red patch survived its 20th use (damage $(held_damage)), expected it to break"
+echo "red patch: broke on the 20th use (durability 20)"
+
+echo "PASS: all twenty-one item ids are giveable and an unknown one is refused, a zombie dropped 2 configured red hearts, a cow dropped none and a warden dropped 2 red + 2 yellow + 2 blue, with gamerule mob_drops=false the same zombie death added no heart and with it true it added 2 again, one red heart smelted into one bhc:red_heart_melted at 100 ticks (not before, input consumed) and the other three tiers at their own 200/300/400 ticks while a stick made nothing, the carried recipe crafted one canister from 4 iron + 1 bone and consumed them while the empty canister added no health, every heart recipe crafted one heart from eight of its melted hearts plus any c:hearts heart (seven crafted nothing) and all six tier recipes traded nine lower melted hearts for one higher and one higher for nine lower, both relic_apple patterns crafted one bhc:relic_apple, 3 bones + a wither skeleton skull crafted 6 bhc:wither_bone and one wither bone crafted 6 bone meal, the coloured canister chain crafted red then yellow then green then blue canisters (the red step without its wither bone crafted nothing) and the soul smithing crafted one bhc:soul_heart_canister from a blue canister + totem with a heart template (a stick template crafted nothing), 1 red 22, 2 red 24, +blue 26, -blue 24, 12 red capped at 40, clear 20, 24 survived respawn + relaunch, a red heart healed exactly 20 (16 -> 36) and was consumed, a stick healed nothing, creative kept its heart, and a full-health survival use still consumed one; max health never rose from eating, a relic apple at 16/40 healed exactly 20 (16 -> 36) and was consumed with Resistance II, Strength II and Haste II at amplifier 1 and ~1200 ticks read back (a stick after effect clear healed nothing and applied nothing) and a creative relic-apple use kept the apple, with max health unchanged throughout, the starting-health tweak set the max-health base to the configured 30 (canisters adding on top to 50, the base alone reading 30 after clearing them, and the saved base persisting at 30 with the tweak off), wither skeletons dropped exactly one bhc:wither_bone at bone_drop_rate=1.0 and none at 0.0 (a zombie dropped neither extra), and a warden dropped exactly one echo shard at echo_shard_drop_rate=1.0 beside its unchanged heart table and none at 0.0, a blue heart patch healed 20 at once (18 -> 30 clamped) taking exactly 1 damage of its 50 durability with an immediate second use blocked by its cooldown, and a red patch broke on its 20th use at cooldown 0, and eating a relic apple after a hunger drain restored food to exactly 20 with saturation at the 20 cap (nutrition 20, modifier 0.8)"

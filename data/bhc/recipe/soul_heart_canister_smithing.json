@@ -1,0 +1,10 @@
+{
+  "type": "minecraft:smithing_transform",
+  "template": "#c:hearts",
+  "base": "bhc:blue_heart_canister",
+  "addition": "minecraft:totem_of_undying",
+  "result": {
+    "count": 1,
+    "id": "bhc:soul_heart_canister"
+  }
+}
