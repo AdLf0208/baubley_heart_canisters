@@ -15,6 +15,15 @@
     "bhc:yellow_heart_canister",
     "bhc:green_heart_canister",
     "bhc:blue_heart_canister",
-    "bhc:soul_heart_canister"
+    "bhc:soul_heart_canister",
+    "bhc:relic_apple",
+    "bhc:wither_bone",
+    "bhc:red_heart_patch",
+    "bhc:yellow_heart_patch",
+    "bhc:green_heart_patch",
+    "bhc:blue_heart_patch",
+    "bhc:soul_heart_crystal",
+    "bhc:heart_amulet",
+    "bhc:soul_heart_amulet"
   ]
 }

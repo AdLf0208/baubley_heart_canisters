@@ -1,0 +1,19 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "group": "bhc:relic_apple",
+  "key": {
+    "#": "minecraft:apple",
+    "D": "#c:gems/diamond",
+    "E": "#c:gems/emerald"
+  },
+  "pattern": [
+    " D ",
+    "E#E",
+    " D "
+  ],
+  "result": {
+    "count": 1,
+    "id": "bhc:relic_apple"
+  }
+}

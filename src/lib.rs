@@ -19,22 +19,29 @@
 //!
 //! The rules themselves live in [`runtime`], byte-identical to the retired bundle's
 //! `runtime.rs` and tested by `cargo test` without the game.
-use std::sync::{Arc, Mutex, PoisonError};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, PoisonError},
+};
 
 use mod_api::{
-    self, AttributeModifier, AttributeOperation, ClientHost, Config as ModConfig, ConfigFile,
-    ConfigKind, ConfigLoadingEvent, ConfigReloadingEvent, GameMode, GameRuleValue, Hooks, Host,
-    HostSide, Identifier, ItemKey, ItemPart, ItemStack, LevelReadError,
-    LivingEntityUseItemFinishEvent, LootDropsEvent, MobCategory, ModifierLifetime, PlayerRef,
-    PlayerTickPostEvent, RandomSource, RegisterConfigsEvent, Registrar, RegistrationContext,
-    ServerHost, UseAnimation, UseAnimationEvent, UseDurationEvent,
+    self, ActiveEffect, AttributeModifier, AttributeOperation, ClientHost, Config as ModConfig,
+    ConfigFile, ConfigKind, ConfigLoadingEvent, ConfigReloadingEvent, EquipmentSlot, GameMode,
+    GameRuleValue, Hand, Hooks, Host, HostSide, Identifier, InteractionResult, InventorySlot,
+    InventorySlotDefinition, ItemKey, ItemPart, ItemPlace, ItemResource, ItemStack, LevelReadError,
+    LivingEntityUseItemFinishEvent, LootDropsEvent, MobCategory, ModPlace, ModifierLifetime,
+    PlaceProvider, PlayerRef, PlayerTickPostEvent, RandomSource, RegisterConfigsEvent, Registrar,
+    RegistrationContext, ServerHost, Transaction, UseAnimation, UseAnimationEvent,
+    UseDurationEvent, UseItemEvent,
 };
 
 pub mod runtime;
 
 use runtime::{
-    CONFIG_FILE, Carried, HEALTH_MODIFIER_ID, MiniHeart, PlayerMode, ServerConfig, format_config,
-    heart_drops, heart_use_duration, next_health, parse_config, use_heart,
+    CONFIG_FILE, Carried, HEALTH_MODIFIER_ID, MiniHeart, PlayerMode, RELIC_APPLE_ITEM,
+    RELIC_EFFECT_TICKS, RELIC_EFFECTS, RELIC_USE_TICKS, ServerConfig, extra_drops, format_config,
+    heart_drops, heart_use_duration, next_health, parse_config, patch_item_id,
+    starting_health_base, use_heart, use_patch, use_relic_apple,
 };
 
 /// The attribute the canisters raise (`HealthModifier.java:19,171`).
@@ -45,13 +52,17 @@ const MAX_HEALTH: &str = "minecraft:max_health";
 const COUNTED_SLOTS: std::ops::RangeInclusive<u32> = 0..=35;
 const OFF_HAND_SLOT: u32 = 40;
 
-/// The session state the hooks and the item Parts share: the server settings.
+/// The session state the hooks, item Parts and inventory slots share: the server settings,
+/// plus the mapping from a mod-place key to the player's amulet container slot.
 type Shared = Arc<Mutex<State>>;
 
 #[derive(Default)]
 struct State {
     /// Upstream's defaults until the game hands the file back at `config_loading`.
     config: ServerConfig,
+    /// Keys handed to `PlaceProvider` by `InventorySlot::place`: key -> (uuid, player slot,
+    /// container slot). Populated on every slot resolution/sync, so it needs no save file.
+    amulet_places: HashMap<u64, (u128, i32, usize)>,
 }
 
 impl State {
@@ -99,6 +110,47 @@ impl Hooks for Mod {
                 },
             );
         }
+        // The relic apple is eaten like a miniature heart but on vanilla's
+        // 32-tick food duration, with no config switch (upstream's always-edible
+        // food; `ItemRelicApple`/`BaseItem(20, 0.8f)`).
+        let relic_apple = r.item_key(RELIC_APPLE_ITEM);
+        r.item_part(relic_apple, RelicApplePart);
+        // One instant-use Part per heart patch (`ItemHeartPatch.use`).
+        for heart in MiniHeart::ALL {
+            let patch = r.item_key(patch_item_id(heart));
+            r.item_part(
+                patch,
+                PatchPart {
+                    heart,
+                    state: Arc::clone(&self.state),
+                },
+            );
+        }
+        // The two amulets are real item containers (four and five canister slots,
+        // `HeartAmuletContainer.java:11,17-21`, `SoulHeartAmuletContainer.java:11,17-21`).
+        // Their slots are exposed on the survival inventory through ee172b7's
+        // mod inventory-slot surface instead of Curios + a bespoke GUI.
+        let heart_amulet = r.item_key(HEART_AMULET_ITEM);
+        r.item_container(&heart_amulet, |_: &dyn Host| Some(4));
+        let soul_amulet = r.item_key(SOUL_AMULET_ITEM);
+        r.item_container(&soul_amulet, |_: &dyn Host| Some(5));
+        r.place_provider(
+            AMULET_PROVIDER,
+            Arc::new(AmuletPlaceProvider {
+                state: Arc::clone(&self.state),
+            }),
+        );
+        for index in 0..CANISTER_FOR_SLOT.len() {
+            r.inventory_slot(
+                &format!("bhc:heart_slot_{index}"),
+                InventorySlotDefinition::new(Arc::new(AmuletSlot {
+                    index,
+                    state: Arc::clone(&self.state),
+                }))
+                .with_position([180, 44 + (index as i16) * 18]),
+            )
+            .expect("bhc owns its amulet inventory slots");
+        }
     }
 
     /// The server settings live in `config/bhc.conf`, upstream's path
@@ -130,7 +182,7 @@ impl Hooks for Mod {
         let HostSide::Server(host) = host else {
             return;
         };
-        let Some(carried) = carried_canisters(&*host, event.player) else {
+        let Some(carried) = amulet_or_carried_canisters(&mut *host, event.player) else {
             return;
         };
         apply_health(host, event.player, &carried, &self.config());
@@ -153,9 +205,12 @@ impl Hooks for Mod {
             return;
         }
         let stack = event.stack;
-        let Some(heart) = MiniHeart::from_item(&stack.item().id(&*host)) else {
+        let item_id = stack.item().id(&*host);
+        let heart = MiniHeart::from_item(&item_id);
+        let relic_apple = item_id == RELIC_APPLE_ITEM;
+        if heart.is_none() && !relic_apple {
             return;
-        };
+        }
         let Some(player) = host.players().acting_player() else {
             return;
         };
@@ -169,9 +224,36 @@ impl Hooks for Mod {
         } else {
             PlayerMode::Other
         };
-        let Some(outcome) = use_heart(heart, health, max_health, mode, &self.config()) else {
+        if let Some(heart) = heart {
+            let Some(outcome) = use_heart(heart, health, max_health, mode, &self.config()) else {
+                return;
+            };
+            if (outcome.health - health).abs() > f32::EPSILON {
+                living.set_health(host, outcome.health);
+            }
+            if outcome.consume {
+                *event.result = one_less(stack);
+            }
             return;
-        };
+        }
+        // `ItemRelicApple.finishUsingItem`: `eat()` first (its food half
+        // feeds below; the shrink unless creative), then Resistance /
+        // Strength / Haste for 1200 ticks at amplifier 1, then `heal(20)`.
+        // The apple stays a plain item whose effects this hook owns (the
+        // miniature-heart shape), so `eat()`'s nutrition/saturation are
+        // applied explicitly through `player_feed` rather than a food
+        // component the vanilla path would also fire.
+        let outcome = use_relic_apple(health, max_health, mode);
+        // `eat()`'s food half: nutrition 20 at saturation modifier 0.8
+        // (`BaseItem(20, 0.8f)`), before the effects and the heal.
+        let _ = player.feed(host, outcome.nutrition, outcome.saturation_modifier);
+        for (effect_id, amplifier) in RELIC_EFFECTS {
+            if let Some(key) = host.effect_key(effect_id) {
+                let effect =
+                    ActiveEffect::new(key, RELIC_EFFECT_TICKS, amplifier, false, true, true);
+                let _ = living.add_effect(host, &effect);
+            }
+        }
         if (outcome.health - health).abs() > f32::EPSILON {
             living.set_health(host, outcome.health);
         }
@@ -211,17 +293,30 @@ impl Hooks for Mod {
             .and_then(|dead| dead.classification(&*host))
             .map_or("", category_name);
         let drawn = level.with_random(&mut *host, |random| {
-            heart_drops(kind, category, &config, || {
-                u32::try_from(random.next_int_bound(100).unwrap_or(0)).unwrap_or(0)
-            })
+            let mut next_percent =
+                || u32::try_from(random.next_int_bound(100).unwrap_or(0)).unwrap_or(0);
+            let hearts = heart_drops(kind, category, &config, &mut next_percent);
+            // `DropHandler.onEntityDrop`'s extra drops ride the same death:
+            // a wither skeleton's wither bone and a warden's echo shard,
+            // each one stack, rolled after the heart table from the same
+            // level random. (Upstream spawns them beside the event's drops;
+            // here they join `event.drops`, under the same mob_drops config
+            // and world-rule gates the heart table already honours.)
+            let extras = extra_drops(kind, &config, &mut next_percent);
+            (hearts, extras)
         });
-        let Some(drops) = drawn else {
+        let Some((drops, extras)) = drawn else {
             return;
         };
         event.drops.extend(
             drops
                 .into_iter()
                 .filter_map(|drop| item_stack(&*host, drop.heart.item_id(), drop.count)),
+        );
+        event.drops.extend(
+            extras
+                .into_iter()
+                .filter_map(|drop| item_stack(&*host, drop.item, drop.count)),
         );
     }
 }
@@ -247,6 +342,86 @@ impl ItemPart for MiniHeartPart {
     /// `Item.getUseAnimation`: the first-person eat pose (`UseAnim.EAT`).
     fn use_animation(&self, _host: &dyn ClientHost, event: &mut UseAnimationEvent<'_>) {
         *event.animation = UseAnimation::Eat;
+    }
+}
+
+/// The relic apple's food chew and eat pose. Upstream's apple carries a
+/// `food` component (`BaseItem(20, 0.8f)`, always edible), so vanilla's
+/// default food duration (32 ticks) and eat animation apply; unlike the
+/// miniature hearts there is no `heart_eating` switch for it. One Part
+/// carries both, as the hearts' does.
+struct RelicApplePart;
+
+#[mod_api::horizon_part]
+impl ItemPart for RelicApplePart {
+    /// Vanilla food `getUseDuration`: 32 ticks.
+    fn use_duration(&self, _host: &dyn Host, event: &mut UseDurationEvent<'_>) {
+        event.duration = RELIC_USE_TICKS;
+    }
+
+    /// The food component's eat animation (`UseAnim.EAT`).
+    fn use_animation(&self, _host: &dyn ClientHost, event: &mut UseAnimationEvent<'_>) {
+        *event.animation = UseAnimation::Eat;
+    }
+}
+
+/// One heart patch's instant use (`ItemHeartPatch.use`): heal the tier amount
+/// at once, take one damage, start the item cooldown, and break at the
+/// patch's durability unless creative. Server-side only; the client answer
+/// stays None so no prediction runs ahead of the authoritative write.
+struct PatchPart {
+    heart: MiniHeart,
+    state: Shared,
+}
+
+#[mod_api::horizon_part]
+impl ItemPart for PatchPart {
+    fn use_item(&self, host: HostSide, event: &mut UseItemEvent<'_>) -> Option<InteractionResult> {
+        let HostSide::Server(host) = host else {
+            return None;
+        };
+        let player = host.player(event.player)?;
+        let living = host.living(player.entity())?;
+        let group = host.item_cooldown_group(event.stack);
+        let on_cooldown = player.has_item_cooldown(&*host, &group).unwrap_or(false);
+        let max_health = living.max_health(&*host).unwrap_or(20.0);
+        let health = living.health(&*host).unwrap_or(max_health);
+        let mode = if player.game_mode(&*host) == Some(GameMode::Creative) {
+            PlayerMode::Creative
+        } else {
+            PlayerMode::Other
+        };
+        let damage = event.stack.damage();
+        let config = lock(&self.state).config();
+        let outcome = use_patch(
+            self.heart,
+            health,
+            max_health,
+            mode,
+            damage,
+            on_cooldown,
+            &config,
+        )?;
+        if (outcome.health - health).abs() > f32::EPSILON {
+            living.set_health(host, outcome.health);
+        }
+        let _ = player.set_item_cooldown(host, &group, outcome.cooldown_ticks);
+        let slot = match event.hand {
+            Hand::Main => EquipmentSlot::MainHand,
+            Hand::Off => EquipmentSlot::OffHand,
+        };
+        if outcome.breaks {
+            if living.set_equipment(host, slot, None).is_err() {
+                return None;
+            }
+        } else {
+            let mut next = event.stack.clone();
+            next.set_damage(damage.saturating_add(1));
+            if living.set_equipment(host, slot, Some(next)).is_err() {
+                return None;
+            }
+        }
+        Some(InteractionResult::SuccessServer)
     }
 }
 
@@ -277,6 +452,18 @@ fn apply_health(
     let Some(living) = host.living(player.entity()) else {
         return;
     };
+    // The starting-health tweak (`StartingHealthHandler`): while enabled,
+    // the `MAX_HEALTH` base is the configured value — written here, before
+    // the bonus modifier is read, so effective max is base + bonus. Upstream
+    // writes on join only; this port re-checks every tick and writes only
+    // when the base differs, which covers joins and config reloads alike
+    // and never touches the base while the tweak is off (a base installed
+    // earlier stays saved, as upstream's does).
+    if let Some(base) = starting_health_base(config)
+        && living.attribute_base(&*host, MAX_HEALTH) != Some(base)
+    {
+        let _ = living.set_attribute_base(host, MAX_HEALTH, base);
+    }
     let Some(old_max) = living.attribute_value(&*host, MAX_HEALTH) else {
         return;
     };
@@ -324,6 +511,178 @@ fn category_name(category: MobCategory) -> &'static str {
     match category {
         MobCategory::Monster => "monster",
         _ => "other",
+    }
+}
+
+/// The registered provider of the amulet's canister slots (`ItemPlace::Mod`).
+const AMULET_PROVIDER: &str = "bhc:amulet";
+/// Upstream's plain amulet has four colour slots; the soul amulet adds a fifth
+/// (`HeartAmuletContainer.java:11,17-21`, `SoulHeartAmuletContainer.java:11,17-21`).
+const HEART_AMULET_ITEM: &str = "bhc:heart_amulet";
+const SOUL_AMULET_ITEM: &str = "bhc:soul_heart_amulet";
+/// One canister colour per amulet slot, in upstream's slot order.
+const CANISTER_FOR_SLOT: [&str; 5] = [
+    "bhc:red_heart_canister",
+    "bhc:yellow_heart_canister",
+    "bhc:green_heart_canister",
+    "bhc:blue_heart_canister",
+    "bhc:soul_heart_canister",
+];
+
+/// How many canister slots an amulet item declares, or `None` for other items.
+fn amulet_slot_count(item: &str) -> Option<usize> {
+    match item {
+        HEART_AMULET_ITEM => Some(4),
+        SOUL_AMULET_ITEM => Some(5),
+        _ => None,
+    }
+}
+
+/// Whether mod inventory slot `index` accepts `item`. Each slot holds its own
+/// colour's canister, matching upstream's fixed container slots.
+fn slot_accepts(index: usize, item: &str) -> bool {
+    CANISTER_FOR_SLOT
+        .get(index)
+        .is_some_and(|want| *want == item)
+}
+
+/// `Inventory`'s slot numbers to `ItemPlace::PlayerSlot` numbers (`native_player_inventory.rs`).
+fn inv_number_to_place(slot: u32) -> Option<i32> {
+    match slot {
+        0..=35 => Some(slot as i32),
+        40 => Some(-106),
+        _ => None,
+    }
+}
+
+/// A stable key for one player's amulet container slot. Re-deriving the same key on
+/// every slot sync keeps the server's advertised bindings stable.
+fn slot_key(uuid: u128, inv_slot: i32, container_slot: usize) -> u64 {
+    let mut x = (uuid as u64)
+        ^ ((uuid >> 64) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ u64::from(inv_slot as u32).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+        ^ (container_slot as u64).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+/// The first amulet stack a player carries, with its `ItemPlace::PlayerSlot` number.
+/// The amulet's container lives in the stack's own `minecraft:container` component,
+/// so its canisters are saved with the player and every write is journaled.
+fn find_amulet(host: &dyn Host, player: PlayerRef) -> Option<(i32, ItemStack)> {
+    let slots = player.inventory_slots(host)?;
+    slots.iter().find_map(|(slot, stack)| {
+        let id = stack.item().id(host);
+        amulet_slot_count(&id)?;
+        Some((inv_number_to_place(*slot)?, stack.clone()))
+    })
+}
+
+/// The canisters that grant health: the worn amulet's container slots when an
+/// amulet is carried, else the carried inventory/off-hand stand-in.
+fn amulet_or_carried_canisters(host: &mut dyn ServerHost, player: PlayerRef) -> Option<Carried> {
+    if let Some((inv_slot, amulet)) = find_amulet(&*host, player) {
+        let count = amulet_slot_count(&amulet.item().id(&*host))?;
+        let parent = Box::new(ItemPlace::PlayerSlot {
+            player: player.uuid(),
+            slot: inv_slot,
+        });
+        let items: Vec<(String, u32)> = (0..count)
+            .filter_map(|slot| {
+                let place = ItemPlace::Nested {
+                    parent: parent.clone(),
+                    slot,
+                };
+                let stack = place.stack(host)?;
+                Some((stack.item().id(&*host), stack.count()))
+            })
+            .collect();
+        return Some(Carried::from_stacks(
+            items.iter().map(|(item, count)| (item.as_str(), *count)),
+        ));
+    }
+    carried_canisters(&*host, player)
+}
+
+/// Resolve a mod-place key to the journaled `Nested` item place in the amulet stack.
+fn resolve_amulet_place(host: &dyn ServerHost, state: &Shared, key: u64) -> Option<ItemPlace> {
+    let (uuid, inv_slot, container_slot) = lock(state).amulet_places.get(&key).copied()?;
+    let _ = host
+        .players()
+        .server_players()
+        .into_iter()
+        .find(|player| player.uuid() == uuid)?;
+    Some(ItemPlace::Nested {
+        parent: Box::new(ItemPlace::PlayerSlot {
+            player: uuid,
+            slot: inv_slot,
+        }),
+        slot: container_slot,
+    })
+}
+
+/// The amulet slot's backing place: a journaled slot inside the player's amulet stack.
+struct AmuletPlaceProvider {
+    state: Shared,
+}
+
+impl PlaceProvider for AmuletPlaceProvider {
+    fn stack(&self, host: &mut dyn ServerHost, key: u64) -> Option<ItemStack> {
+        resolve_amulet_place(&*host, &self.state, key)?.stack(host)
+    }
+
+    fn insert(
+        &self,
+        host: &mut dyn ServerHost,
+        tx: &Transaction,
+        key: u64,
+        resource: &ItemResource,
+        amount: u32,
+    ) -> u32 {
+        let Some(place) = resolve_amulet_place(&*host, &self.state, key) else {
+            return 0;
+        };
+        place.insert(host, tx, resource, amount)
+    }
+
+    fn extract(
+        &self,
+        host: &mut dyn ServerHost,
+        tx: &Transaction,
+        key: u64,
+        resource: &ItemResource,
+        amount: u32,
+    ) -> u32 {
+        let Some(place) = resolve_amulet_place(&*host, &self.state, key) else {
+            return 0;
+        };
+        place.extract(host, tx, resource, amount)
+    }
+}
+
+/// One mod-owned survival-inventory slot of the worn amulet (`MenusRegistrar::inventory_slot`).
+struct AmuletSlot {
+    index: usize,
+    state: Shared,
+}
+
+impl InventorySlot for AmuletSlot {
+    fn place(&self, host: &mut dyn ServerHost, player: PlayerRef) -> Option<ModPlace> {
+        let (inv_slot, amulet) = find_amulet(&*host, player)?;
+        let id = amulet.item().id(&*host);
+        if self.index >= amulet_slot_count(&id)? {
+            return None;
+        }
+        let key = slot_key(player.uuid(), inv_slot, self.index);
+        lock(&self.state)
+            .amulet_places
+            .insert(key, (player.uuid(), inv_slot, self.index));
+        Some(ModPlace::new(AMULET_PROVIDER, key))
+    }
+
+    fn may_place(&self, host: &dyn Host, _player: PlayerRef, stack: &ItemStack) -> bool {
+        slot_accepts(self.index, &stack.item().id(host))
     }
 }
 
@@ -418,6 +777,57 @@ mod tests {
         assert!(mob_loot_allowed(Ok(Some(GameRuleValue::Int(0)))));
         for error in [LevelReadError::Stale, LevelReadError::Unavailable] {
             assert!(mob_loot_allowed(Err(error)), "{error:?}");
+        }
+    }
+
+    #[test]
+    fn the_amulet_declares_upstreams_four_and_five_canister_slots() {
+        assert_eq!(amulet_slot_count("bhc:heart_amulet"), Some(4));
+        assert_eq!(amulet_slot_count("bhc:soul_heart_amulet"), Some(5));
+        assert_eq!(amulet_slot_count("bhc:red_heart_canister"), None);
+        assert_eq!(amulet_slot_count("minecraft:stick"), None);
+    }
+
+    #[test]
+    fn each_amulet_slot_accepts_only_its_own_colour_canister() {
+        let colours = [
+            "bhc:red_heart_canister",
+            "bhc:yellow_heart_canister",
+            "bhc:green_heart_canister",
+            "bhc:blue_heart_canister",
+            "bhc:soul_heart_canister",
+        ];
+        for (index, colour) in colours.iter().enumerate() {
+            assert!(slot_accepts(index, colour), "slot {index} accepts {colour}");
+            for (other_index, other) in colours.iter().enumerate() {
+                if index != other_index {
+                    assert!(
+                        !slot_accepts(index, other),
+                        "slot {index} must refuse {other}"
+                    );
+                }
+            }
+            assert!(!slot_accepts(index, "minecraft:stick"));
+        }
+        assert!(!slot_accepts(5, "bhc:soul_heart_canister"));
+    }
+
+    #[test]
+    fn an_amulet_place_key_is_stable_and_slot_scoped() {
+        let a = slot_key(0x1234_5678_9ABC_DEF0_1111_2222_3333_4444, 7, 2);
+        assert_eq!(a, slot_key(0x1234_5678_9ABC_DEF0_1111_2222_3333_4444, 7, 2));
+        assert_ne!(a, slot_key(0x1234_5678_9ABC_DEF0_1111_2222_3333_4444, 8, 2));
+        assert_ne!(a, slot_key(0x1234_5678_9ABC_DEF0_1111_2222_3333_4444, 7, 3));
+        assert_ne!(a, slot_key(0x9999_5678_9ABC_DEF0_1111_2222_3333_4444, 7, 2));
+    }
+
+    #[test]
+    fn inventory_numbers_map_to_player_place_numbers() {
+        assert_eq!(inv_number_to_place(0), Some(0));
+        assert_eq!(inv_number_to_place(35), Some(35));
+        assert_eq!(inv_number_to_place(40), Some(-106));
+        for slot in [36, 37, 38, 39, 41, 42, 43] {
+            assert_eq!(inv_number_to_place(slot), None, "slot {slot}");
         }
     }
 }

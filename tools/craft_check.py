@@ -21,7 +21,21 @@ and that the grid was **consumed**:
    (the pattern needs all eight);
 6. the six tier-conversion recipes: nine lower melted hearts -> one higher
    (shaped) and one higher -> nine lower (shapeless), for red/yellow,
-   yellow/green and green/blue.
+   yellow/green and green/blue;
+7. the coloured-canister chain (0.2.4): both `relic_apple` patterns, `wither_bone`
+   (3 bones + a wither skeleton skull -> 6) and `wither_bone_to_bonemeal`
+   (1 -> 6 bone meal), then the four shapeless canister steps — empty canister +
+   red heart + relic apple + wither bone (`#c:wither_bones`) -> red canister
+   (the same three without the wither bone crafts nothing), red canister +
+   yellow heart + enchanted golden apple -> yellow, yellow canister + green
+   heart + nether star (`#c:nether_stars`) + shulker shell -> green, green
+   canister + blue heart + netherite block (`#c:storage_blocks/netherite`) +
+   amethyst shard (`#c:gems/amethyst`) -> blue;
+8. `soul_heart_canister_smithing` in the smithing table (slots 600 template,
+   601 base, 602 addition, 650 result): a `#c:hearts` heart template + blue
+   canister + totem of undying -> one soul canister; a stick template -> nothing;
+9. the four heart-patch recipes (0.2.8): wool + string around the tier's heart
+   (`" W " / "SHS" / " W "`, `#minecraft:wool` + `#c:strings`) -> one patch.
 
 The four smelting recipes are in a furnace, driven by `tools/e2e.sh` (the
 100/200/300/400-tick cook times do not fit a grid probe). The table is replaced
@@ -84,6 +98,90 @@ def conversion_cases():
                 "place": [(f"bhc:{high}_heart_melted", CENTRE)],
                 "want": (f"bhc:{low}_heart_melted", 9),
                 "consume": [f"bhc:{high}_heart_melted"],
+            }
+        )
+    return cases
+
+
+def coloured_cases():
+    """0.2.4: relic_apple x2, wither_bone chain, the four canister steps."""
+    cases = [
+        {
+            "label": "relic_apple.json: apple + 2 diamond (#c:gems/diamond) + 2 emerald (#c:gems/emerald)",
+            "items": [("minecraft:apple", 1), ("minecraft:diamond", 2), ("minecraft:emerald", 2)],
+            "place": [("minecraft:diamond", ["101", "107"]), ("minecraft:emerald", ["103", "105"]), ("minecraft:apple", CENTRE)],
+            "want": ("bhc:relic_apple", 1),
+            "consume": ["minecraft:apple", "minecraft:diamond", "minecraft:emerald"],
+        },
+        {
+            "label": "relic_apple_rotated.json: apple + 2 emerald + 2 diamond (rotated cross)",
+            "items": [("minecraft:apple", 1), ("minecraft:diamond", 2), ("minecraft:emerald", 2)],
+            "place": [("minecraft:emerald", ["101", "107"]), ("minecraft:diamond", ["103", "105"]), ("minecraft:apple", CENTRE)],
+            "want": ("bhc:relic_apple", 1),
+            "consume": ["minecraft:apple", "minecraft:diamond", "minecraft:emerald"],
+        },
+        {
+            "label": "wither_bone.json: 3 bone (#c:bones) + wither skeleton skull -> 6",
+            "items": [("minecraft:bone", 3), ("minecraft:wither_skeleton_skull", 1)],
+            "place": [("minecraft:bone", ["100", "101", "102"]), ("minecraft:wither_skeleton_skull", ["103"])],
+            "want": ("bhc:wither_bone", 6),
+            "consume": ["minecraft:bone", "minecraft:wither_skeleton_skull"],
+        },
+        {
+            "label": "wither_bone_to_bonemeal.json: 1 wither bone -> 6 bone meal",
+            "items": [("bhc:wither_bone", 1)],
+            "place": [("bhc:wither_bone", ["100"])],
+            "want": ("minecraft:bone_meal", 6),
+            "consume": ["bhc:wither_bone"],
+        },
+        {
+            "label": "red_heart_canister.json: canister + red heart + relic apple + wither bone (#c:wither_bones)",
+            "items": [("bhc:canister", 1), ("bhc:red_heart", 1), ("bhc:relic_apple", 1), ("bhc:wither_bone", 1)],
+            "place": [("bhc:canister", ["100"]), ("bhc:red_heart", ["101"]), ("bhc:relic_apple", ["102"]), ("bhc:wither_bone", ["103"])],
+            "want": ("bhc:red_heart_canister", 1),
+            "consume": ["bhc:canister", "bhc:red_heart", "bhc:relic_apple", "bhc:wither_bone"],
+        },
+        {
+            "label": "yellow_heart_canister.json: red canister + yellow heart + enchanted golden apple",
+            "items": [("bhc:red_heart_canister", 1), ("bhc:yellow_heart", 1), ("minecraft:enchanted_golden_apple", 1)],
+            "place": [("bhc:red_heart_canister", ["100"]), ("bhc:yellow_heart", ["101"]), ("minecraft:enchanted_golden_apple", ["102"])],
+            "want": ("bhc:yellow_heart_canister", 1),
+            "consume": ["bhc:red_heart_canister", "bhc:yellow_heart", "minecraft:enchanted_golden_apple"],
+        },
+        {
+            "label": "green_heart_canister.json: yellow canister + green heart + nether star (#c:nether_stars) + shulker shell",
+            "items": [("bhc:yellow_heart_canister", 1), ("bhc:green_heart", 1), ("minecraft:nether_star", 1), ("minecraft:shulker_shell", 1)],
+            "place": [("bhc:yellow_heart_canister", ["100"]), ("bhc:green_heart", ["101"]), ("minecraft:nether_star", ["102"]), ("minecraft:shulker_shell", ["103"])],
+            "want": ("bhc:green_heart_canister", 1),
+            "consume": ["bhc:yellow_heart_canister", "bhc:green_heart", "minecraft:nether_star", "minecraft:shulker_shell"],
+        },
+        {
+            "label": "blue_heart_canister.json: green canister + blue heart + netherite block (#c:storage_blocks/netherite) + amethyst shard (#c:gems/amethyst)",
+            "items": [("bhc:green_heart_canister", 1), ("bhc:blue_heart", 1), ("minecraft:netherite_block", 1), ("minecraft:amethyst_shard", 1)],
+            "place": [("bhc:green_heart_canister", ["100"]), ("bhc:blue_heart", ["101"]), ("minecraft:netherite_block", ["102"]), ("minecraft:amethyst_shard", ["103"])],
+            "want": ("bhc:blue_heart_canister", 1),
+            "consume": ["bhc:green_heart_canister", "bhc:blue_heart", "minecraft:netherite_block", "minecraft:amethyst_shard"],
+        },
+    ]
+    return cases
+
+
+def patch_cases():
+    """0.2.8: the four heart-patch recipes: ' W /SHS/ W ' -> 1 patch."""
+    cases = []
+    for colour in COLOURS:
+        heart = f"bhc:{colour}_heart"
+        cases.append(
+            {
+                "label": f"{colour}_heart_patch.json: 2 wool (#minecraft:wool) + 2 string (#c:strings) + {heart}",
+                "items": [("minecraft:white_wool", 2), ("minecraft:string", 2), (heart, 1)],
+                "place": [
+                    ("minecraft:white_wool", ["101", "107"]),
+                    ("minecraft:string", ["103", "105"]),
+                    (heart, CENTRE),
+                ],
+                "want": (f"bhc:{colour}_heart_patch", 1),
+                "consume": ["minecraft:white_wool", "minecraft:string", heart],
             }
         )
     return cases
@@ -209,6 +307,61 @@ def main():
         if got is not None:
             failures.append(f"{label}: control crafted {got.get('count')} {got.get('item')}")
 
+    def smith_setup(items):
+        try:
+            run("close")
+        except SystemExit:
+            pass
+        wait(5)
+        run("setblock", x, y, z, "minecraft:air")
+        run("setblock", x, y, z, "minecraft:smithing_table")
+        wait(2)
+        run("command", f"tp @s {float(x) - 0.5} {y} {float(z) + 0.5}")
+        wait(3)
+        run("command", "clear @s")
+        for item, count in items:
+            run("give", item, str(count))
+        wait(3)
+        run("interact", x, y, z)
+        wait(5)
+        for _ in range(10):
+            if "slots" in run("screen"):
+                return
+            wait(2)
+        raise SystemExit("the smithing table did not open a menu")
+
+    def smith_result():
+        stack = [s for s in slots() if s["slot"] == 650]
+        if not stack or not stack[0].get("item"):
+            return None
+        return stack[0]
+
+    def smith_expect(label, template, want):
+        smith_setup([(template, 1), ("bhc:blue_heart_canister", 1), ("minecraft:totem_of_undying", 1)])
+        place(template, ["600"])
+        place("bhc:blue_heart_canister", ["601"])
+        place("minecraft:totem_of_undying", ["602"])
+        got = smith_result()
+        print(f"{label} ->", json.dumps(got))
+        if want is None:
+            if got is not None:
+                failures.append(f"{label}: control crafted {got.get('count')} {got.get('item')}")
+            return
+        if not got or got.get("item") != want[0] or got.get("count") != want[1]:
+            failures.append(f"{label}: expected {want[1]} {want[0]}, got {got}")
+            return
+        run("click-slot", "650")
+        wait(3)
+        run("close")
+        wait(3)
+        got_counts = counts()
+        print("  inventory after taking it ->", json.dumps(got_counts))
+        if got_counts.get(want[0], 0) != want[1]:
+            failures.append(f"{label}: the inventory holds {got_counts.get(want[0], 0)} {want[0]}, expected {want[1]}")
+        for item in (template, "bhc:blue_heart_canister", "minecraft:totem_of_undying"):
+            if got_counts.get(item, 0) != 0:
+                failures.append(f"{label}: {got_counts.get(item, 0)} {item} left, so the smithing inputs were not consumed")
+
     expect(
         "4 iron + 1 bone (canister.json)",
         [("minecraft:iron_ingot", 4), ("minecraft:bone", 1)],
@@ -254,6 +407,115 @@ def main():
             consume=case["consume"],
         )
 
+    for case in coloured_cases():
+        expect(
+            case["label"],
+            case["items"],
+            case["place"],
+            case["want"][0],
+            case["want"][1],
+            consume=case["consume"],
+        )
+
+    for case in patch_cases():
+        expect(
+            case["label"],
+            case["items"],
+            case["place"],
+            case["want"][0],
+            case["want"][1],
+            consume=case["consume"],
+        )
+
+    expect(
+        "soul_heart_crystal.json: 4 echo shard + amethyst shard + blue/green/red/yellow hearts (#R#/YAG/#B#)",
+        [
+            ("minecraft:echo_shard", 4),
+            ("minecraft:amethyst_shard", 1),
+            ("bhc:blue_heart", 1),
+            ("bhc:green_heart", 1),
+            ("bhc:red_heart", 1),
+            ("bhc:yellow_heart", 1),
+        ],
+        [
+            ("minecraft:echo_shard", ["100", "102", "106", "108"]),
+            ("bhc:red_heart", ["101"]),
+            ("bhc:yellow_heart", ["103"]),
+            ("minecraft:amethyst_shard", CENTRE),
+            ("bhc:green_heart", ["105"]),
+            ("bhc:blue_heart", ["107"]),
+        ],
+        "bhc:soul_heart_crystal",
+        1,
+        consume=[
+            "minecraft:echo_shard",
+            "minecraft:amethyst_shard",
+            "bhc:blue_heart",
+            "bhc:green_heart",
+            "bhc:red_heart",
+            "bhc:yellow_heart",
+        ],
+    )
+
+    expect(
+        "enchanted_golden_apple.json: 8 gold blocks (#c:storage_blocks/gold) around an apple",
+        [("minecraft:gold_block", 8), ("minecraft:apple", 1)],
+        [("minecraft:gold_block", RING), ("minecraft:apple", CENTRE)],
+        "minecraft:enchanted_golden_apple",
+        1,
+        consume=["minecraft:gold_block", "minecraft:apple"],
+    )
+
+    expect_empty(
+        "red canister without its wither bone (canister + red heart + relic apple)",
+        [("bhc:canister", 1), ("bhc:red_heart", 1), ("bhc:relic_apple", 1)],
+        [("bhc:canister", ["100"]), ("bhc:red_heart", ["101"]), ("bhc:relic_apple", ["102"])],
+    )
+
+    smith_expect(
+        "soul_heart_canister_smithing: red heart template (#c:hearts) + blue canister + totem",
+        "bhc:red_heart",
+        ("bhc:soul_heart_canister", 1),
+    )
+    smith_expect(
+        "soul smithing with a stick template (the template must be a #c:hearts heart)",
+        "minecraft:stick",
+        None,
+    )
+
+    # The two amulet recipes (0.2.12): the plain amulet uses the jar's shaped
+    # pattern with #c:glass_blocks/colorless, #c:hearts and #c:strings; the soul
+    # amulet is shapeless (heart_amulet + soul_heart_crystal).
+    expect(
+        "heart_amulet.json: 3 glass (#c:glass_blocks/colorless), 2 string (#c:strings) and a heart (#c:hearts)",
+        [
+            ("minecraft:glass", 3),
+            ("minecraft:string", 2),
+            ("bhc:red_heart", 1),
+        ],
+        [
+            ("minecraft:glass", ["103", "105", "107"]),
+            ("minecraft:string", ["100", "102"]),
+            ("bhc:red_heart", ["104"]),
+        ],
+        "bhc:heart_amulet",
+        1,
+        consume=["minecraft:glass", "minecraft:string", "bhc:red_heart"],
+    )
+    expect(
+        "soul_heart_amulet.json: heart_amulet + soul_heart_crystal (shapeless)",
+        [("bhc:heart_amulet", 1), ("bhc:soul_heart_crystal", 1)],
+        [("bhc:heart_amulet", ["100"]), ("bhc:soul_heart_crystal", ["101"])],
+        "bhc:soul_heart_amulet",
+        1,
+        consume=["bhc:heart_amulet", "bhc:soul_heart_crystal"],
+    )
+    expect_empty(
+        "a lone heart_amulet has no soul amulet recipe",
+        [("bhc:heart_amulet", 1)],
+        [("bhc:heart_amulet", ["100"])],
+    )
+
     # Leave one crafted canister in the inventory: every case above starts with
     # `clear @s`, and the caller asserts that the *crafted* item raises max
     # health, so the last grid must be the real recipe again.
@@ -279,7 +541,14 @@ def main():
         "recipes craft one heart of their colour from eight of their melted hearts "
         "plus any #c:hearts heart (and seven melteds craft nothing), and all six "
         "tier recipes trade nine lower melted hearts for one higher and one higher "
-        "for nine lower — every case consuming its grid"
+        "for nine lower, both relic_apple patterns, the wither_bone chain and "
+        "the four coloured canister steps (red without its wither bone crafts "
+        "nothing), and the soul smithing from a blue canister + totem with a "
+        "heart template (a stick template crafts nothing), and all four heart-patch "
+        "recipes (wool + string + heart), the soul heart crystal, and the "
+        "enchanted golden apple (8 gold blocks around an apple) "
+        "(echo shards + amethyst + the four hearts) — every case "
+        "consuming its grid/inputs"
     )
 
 

@@ -1,0 +1,15 @@
+{
+  "type": "minecraft:crafting_shapeless",
+  "category": "misc",
+  "group": "bhc:blue_heart_canister",
+  "ingredients": [
+    "bhc:green_heart_canister",
+    "bhc:blue_heart",
+    "#c:storage_blocks/netherite",
+    "#c:gems/amethyst"
+  ],
+  "result": {
+    "count": 1,
+    "id": "bhc:blue_heart_canister"
+  }
+}

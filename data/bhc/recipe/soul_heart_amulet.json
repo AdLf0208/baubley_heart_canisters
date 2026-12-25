@@ -1,0 +1,13 @@
+{
+  "type": "minecraft:crafting_shapeless",
+  "category": "misc",
+  "group": "bhc:soul_heart_amulet",
+  "ingredients": [
+    "bhc:heart_amulet",
+    "bhc:soul_heart_crystal"
+  ],
+  "result": {
+    "count": 1,
+    "id": "bhc:soul_heart_amulet"
+  }
+}

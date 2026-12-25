@@ -1,15 +1,15 @@
-# Package receipt — bhc 0.2.3
+# Package receipt — bhc 0.2.12
 
 | field | value |
 |---|---|
-| version | `0.2.3` |
+| version | `0.2.12` |
 | file | `bhc.hmod` |
-| bytes | 49,120 |
-| sha256 | `2788a8aed2b919abbbdd33278ed31e4629f40f83265af6376ab60457fa2ff3ae` |
+| bytes | 83,412 |
+| sha256 | `c056313bd11476c37a054736303d47ba3dfd0b91905707e14950ef26f9863039` |
 | source | this tag — the tree here is the source that produced the archive |
 | game | 26.3 |
-| horizon | `0a875da91dbb0fdcb7ba8c42c11341aa229af51a` |
-| horizon-mixins | `e59da9094f0c2fdda6c627fe9eff22dec6a906f0` |
+| horizon | `ee172b7b26ebc080a62d0914363e5e3c4de68c84` |
+| horizon-mixins | `4b21053b491513f3991272cca1898e39889de06c` |
 
 ## Verification of these exact bytes
 
