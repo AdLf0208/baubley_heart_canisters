@@ -1739,4 +1739,82 @@ mod tests {
         );
         assert_eq!(parse_config(&format_config(&c)), c);
     }
+
+    #[test]
+    fn the_four_heartpulse_belts_name_their_heart_types() {
+        assert_eq!(belt_item_id(MiniHeart::Red), "bhc:red_heartpulse_belt");
+        assert_eq!(
+            belt_item_id(MiniHeart::Yellow),
+            "bhc:yellow_heartpulse_belt"
+        );
+        assert_eq!(belt_item_id(MiniHeart::Green), "bhc:green_heartpulse_belt");
+        assert_eq!(belt_item_id(MiniHeart::Blue), "bhc:blue_heartpulse_belt");
+        for heart in MiniHeart::ALL {
+            assert_eq!(belt_from_item(belt_item_id(heart)), Some(heart));
+        }
+        assert_eq!(belt_from_item("bhc:red_heart_canister"), None);
+        assert_eq!(belt_from_item("minecraft:stick"), None);
+    }
+
+    #[test]
+    fn the_belt_multipliers_are_upstreams_heart_type_multipliers() {
+        // `HeartType.java`: RED(20,1), YELLOW(40,2), GREEN(60,3), BLUE(80,4), SOUL(0,0).
+        assert_eq!(belt_multiplier(MiniHeart::Red), 1);
+        assert_eq!(belt_multiplier(MiniHeart::Yellow), 2);
+        assert_eq!(belt_multiplier(MiniHeart::Green), 3);
+        assert_eq!(belt_multiplier(MiniHeart::Blue), 4);
+    }
+
+    #[test]
+    fn the_belt_bonuses_match_heart_pulse_handler() {
+        // `HeartPulseHandler.applyMovementSpeed`: 0.12 * multiplier, add_multiplied_base;
+        // `applyStepHeight`: 0.4, add_value; `applyJumpStrength`: 0.08 * multiplier, add_value.
+        assert!((belt_movement_speed_bonus(1) - 0.12).abs() < 1e-9);
+        assert!((belt_movement_speed_bonus(4) - 0.48).abs() < 1e-9);
+        assert!((belt_step_height_bonus() - 0.4).abs() < 1e-9);
+        assert!((belt_jump_strength_bonus(1) - 0.08).abs() < 1e-9);
+        assert!((belt_jump_strength_bonus(4) - 0.32).abs() < 1e-9);
+    }
+
+    #[test]
+    fn the_highest_carried_belt_wins_and_a_stick_is_no_belt() {
+        // Upstream has one Curios belt slot, so carrying several never stacks:
+        // the best belt carried supplies the multiplier.
+        let with_stick = [
+            "minecraft:stick",
+            "bhc:yellow_heartpulse_belt",
+            "bhc:red_heartpulse_belt",
+        ];
+        assert_eq!(carried_belt(with_stick), Some(MiniHeart::Yellow));
+        let two = ["bhc:blue_heartpulse_belt", "bhc:green_heartpulse_belt"];
+        assert_eq!(carried_belt(two), Some(MiniHeart::Blue));
+        assert_eq!(carried_belt(["minecraft:stick"]), None);
+        assert_eq!(carried_belt(std::iter::empty()), None);
+    }
+
+    #[test]
+    fn a_belt_cancels_a_fall_of_at_most_six_blocks() {
+        // `HeartPulseHandler.onLivingFall`: distance <= 6.0f -> setCanceled(true).
+        assert!(belt_cancels_fall(3.0));
+        assert!(belt_cancels_fall(6.0));
+        assert!(!belt_cancels_fall(6.01));
+        assert!(!belt_cancels_fall(7.0));
+        assert!(!belt_cancels_fall(f64::NAN));
+    }
+
+    #[test]
+    fn the_belt_modifier_ids_and_attribute_ids_are_upstreams() {
+        assert_eq!(
+            BELT_MOVEMENT_SPEED_MODIFIER_ID,
+            "bhc:heartpulse_movement_speed"
+        );
+        assert_eq!(BELT_STEP_HEIGHT_MODIFIER_ID, "bhc:heartpulse_step_height");
+        assert_eq!(
+            BELT_JUMP_STRENGTH_MODIFIER_ID,
+            "bhc:heartpulse_jump_strength"
+        );
+        assert_eq!(MOVEMENT_SPEED_ATTRIBUTE, "minecraft:movement_speed");
+        assert_eq!(STEP_HEIGHT_ATTRIBUTE, "minecraft:step_height");
+        assert_eq!(JUMP_STRENGTH_ATTRIBUTE, "minecraft:jump_strength");
+    }
 }

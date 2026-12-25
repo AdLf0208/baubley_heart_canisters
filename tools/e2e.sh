@@ -69,12 +69,12 @@
 # assertion is alive.
 set -euo pipefail
 
-CLONE=${CAMPAIGN_ROOT:-$(cd "$(dirname "$0")/../../.." && pwd)}
+CLONE=${CLONE:-$(cd "$(dirname "$0")/.." && pwd)}
 # Hosted (gh-slice) checkouts are flat: the port root is this script's parent
 # directory. The campaign layout keeps the same shape (ports/bhc/tools/..), so
 # prefer the script-relative port and fall back to the campaign path.
 PORT=${PORT:-$(cd "$(dirname "$0")/.." && pwd)}
-[ -f "$PORT/horizon-mod.toml" ] || PORT=$CLONE/ports/bhc
+[ -f "$PORT/horizon-mod.toml" ] || PORT=${PORT:-$CLONE}
 # The launcher exports the ctl beside the game; the campaign's shared ctl at the
 # retired pin is only a fallback for a hand-run.
 CTL=${CTL:-$CLONE/ports/_shared/bin/horizon-ee172b7/horizon-ctl}
@@ -120,6 +120,32 @@ max_health() {
     ctl wait 5 >/dev/null
     ctl messages 5 | jq -r '.chat[0]' \
         | grep -oE 'is -?[0-9]+(\.[0-9]+)?' | head -1 | awk '{print $2}' | cut -d. -f1
+}
+# A vanilla `/attribute ... get` reply ("The player's movement speed is 0.1").
+attribute_value() {
+    ctl command "attribute @s $1 get" | jq -r '.chat | join(" ")' \
+        | grep -oE 'is -?[0-9]+(\.[0-9]+)?' | head -1 | awk '{print $2}'
+}
+float_eq() {
+    awk -v g="$1" -v w="$2" \
+        'BEGIN { exit !(g != "" && (g - w) < 0.002 && (w - g) < 0.002) }'
+}
+# The modifier write can land a tick after the inventory change, so the value
+# is polled for the expected float within a small tolerance (f32 bases).
+expect_attribute_near() { # ATTRIBUTE EXPECTED LABEL
+    local got tries=0
+    while :; do
+        got=$(attribute_value "$1")
+        float_eq "$got" "$2" && break
+        tries=$((tries + 1))
+        [ "$tries" -lt 12 ] || break
+        ctl wait 2 >/dev/null
+    done
+    if ! float_eq "$got" "$2"; then
+        ctl command "attribute @s $1 get" >&2 || true
+        fail "$3: expected $1 = $2, got ${got:-nothing}"
+    fi
+    echo "attribute $1 = $got ($3)"
 }
 # The attribute/heal write can land a tick after the use or the modifier set,
 # so the exact value is polled for up to ~2 s instead of read once.
@@ -339,7 +365,7 @@ launch() { # launch WORLD [GAME]
 # and the zombie drops nothing, so the identical assertions fail.
 item_and_drop_leg() {
     say "every content item id is giveable, and an unknown id is refused"
-    ITEMS="bhc:canister bhc:red_heart bhc:yellow_heart bhc:green_heart bhc:blue_heart bhc:red_heart_melted bhc:yellow_heart_melted bhc:green_heart_melted bhc:blue_heart_melted bhc:red_heart_canister bhc:yellow_heart_canister bhc:green_heart_canister bhc:blue_heart_canister bhc:soul_heart_canister bhc:relic_apple bhc:wither_bone bhc:red_heart_patch bhc:yellow_heart_patch bhc:green_heart_patch bhc:blue_heart_patch bhc:soul_heart_crystal"
+    ITEMS="bhc:canister bhc:red_heart bhc:yellow_heart bhc:green_heart bhc:blue_heart bhc:red_heart_melted bhc:yellow_heart_melted bhc:green_heart_melted bhc:blue_heart_melted bhc:red_heart_canister bhc:yellow_heart_canister bhc:green_heart_canister bhc:blue_heart_canister bhc:soul_heart_canister bhc:relic_apple bhc:wither_bone bhc:red_heart_patch bhc:yellow_heart_patch bhc:green_heart_patch bhc:blue_heart_patch bhc:soul_heart_crystal bhc:red_heartpulse_belt bhc:yellow_heartpulse_belt bhc:green_heartpulse_belt bhc:blue_heartpulse_belt"
     for item in $ITEMS; do
         ctl give "$item" 1 >/dev/null || fail "the package did not provide $item"
     done
@@ -652,6 +678,123 @@ amulet_leg() {
     ctl chat "/clear @s" >/dev/null
     ctl wait 6
     expect_health 20 "amulet and its canisters cleared"
+    ctl command "gamemode creative @s" >/dev/null
+    ctl wait 4
+}
+
+# Heartpulse belts (0.2.13): upstream `ItemHeartPulseBelt` + `HeartPulseHandler`
+# (1.4.1 and 1.5.0 jars, `javap -c`): a worn belt adds MOVEMENT_SPEED
+# +0.12*HeartType.multiplier (ADD_MULTIPLIED_BASE), STEP_HEIGHT +0.4
+# (ADD_VALUE) and JUMP_STRENGTH +0.08*multiplier (ADD_VALUE) while equipped,
+# and cancels fall handling for falls of at most 6.0 blocks; it does not heal.
+# Upstream wears it in a Curios belt slot, which the pin has no equivalent for:
+# the port's carried-inventory scan stands in for the belt slot (the same
+# documented deviation as the canisters), so the modifiers are read back
+# through vanilla `/attribute`. The bucket is identical for every belt tier:
+# red multiplier 1, yellow 2, green 3, blue 4.
+belt_leg() {
+    local base_ms base_sh base_js want_ms want_sh want_js tier name m
+    say "heartpulse belt: baseline attributes, a stick control, then each tier's worn modifiers"
+    ctl command "gamemode survival @s" >/dev/null
+    ctl wait 4
+    ctl command "difficulty peaceful" >/dev/null
+    ctl command "effect clear @s" >/dev/null
+    ctl chat "/clear @s" >/dev/null
+    ctl wait 6
+    heal_full
+    expect_current_health 30 "belt leg baseline full at base 30"
+    base_ms=$(attribute_value minecraft:movement_speed)
+    base_sh=$(attribute_value minecraft:step_height)
+    base_js=$(attribute_value minecraft:jump_strength)
+    [ -n "$base_ms" ] && [ -n "$base_sh" ] && [ -n "$base_js" ] \
+        || fail "cannot read the baseline attributes (ms=${base_ms:-?} sh=${base_sh:-?} js=${base_js:-?})"
+    echo "baseline attributes: movement_speed $base_ms step_height $base_sh jump_strength $base_js"
+    expect_attribute_near minecraft:movement_speed "$base_ms" "no belt baseline"
+    expect_attribute_near minecraft:step_height "$base_sh" "no belt baseline"
+    expect_attribute_near minecraft:jump_strength "$base_js" "no belt baseline"
+
+    # A control stick in the same inventory changes none of them.
+    ctl give minecraft:stick 1 >/dev/null || fail "cannot give the stick control"
+    ctl wait 6
+    expect_attribute_near minecraft:movement_speed "$base_ms" "a stick changes nothing"
+    expect_attribute_near minecraft:step_height "$base_sh" "a stick changes nothing"
+    expect_attribute_near minecraft:jump_strength "$base_js" "a stick changes nothing"
+    clear_item minecraft:stick
+
+    # Each belt tier: red multiplier 1, yellow 2, green 3, blue 4.
+    for tier in red:1 yellow:2 green:3 blue:4; do
+        name=${tier%%:*}
+        m=${tier##*:}
+        ctl chat "/clear @s" >/dev/null
+        ctl wait 4
+        ctl give "bhc:${name}_heartpulse_belt" 1 >/dev/null \
+            || fail "the package did not provide bhc:${name}_heartpulse_belt"
+        ctl wait 6
+        [ "$(item_count "bhc:${name}_heartpulse_belt")" -eq 1 ] \
+            || fail "bhc:${name}_heartpulse_belt was not in the inventory after /give"
+        want_ms=$(awk -v b="$base_ms" -v m="$m" 'BEGIN { printf "%.6f", b * (1 + 0.12 * m) }')
+        want_sh=$(awk -v b="$base_sh" 'BEGIN { printf "%.6f", b + 0.4 }')
+        want_js=$(awk -v b="$base_js" -v m="$m" 'BEGIN { printf "%.6f", b + 0.08 * m }')
+        expect_attribute_near minecraft:movement_speed "$want_ms" "${name} belt (multiplier $m): +0.12 x $m movement speed"
+        expect_attribute_near minecraft:step_height "$want_sh" "${name} belt: +0.4 step height"
+        expect_attribute_near minecraft:jump_strength "$want_js" "${name} belt: +0.08 x $m jump strength"
+    done
+
+    # One belt slot upstream: the highest tier carried wins and never stacks.
+    ctl give bhc:red_heartpulse_belt 1 >/dev/null
+    ctl wait 6
+    want_ms=$(awk -v b="$base_ms" 'BEGIN { printf "%.4f", b * (1 + 0.12 * 4) }')
+    expect_attribute_near minecraft:movement_speed "$want_ms" "blue + red carried: the blue belt's multiplier 4 still wins"
+    ctl chat "/clear @s" >/dev/null
+    ctl wait 6
+    expect_attribute_near minecraft:movement_speed "$base_ms" "belts cleared: modifiers removed"
+    expect_attribute_near minecraft:step_height "$base_sh" "belts cleared: modifiers removed"
+    expect_attribute_near minecraft:jump_strength "$base_js" "belts cleared: modifiers removed"
+
+    # Fall guard: upstream `HeartPulseHandler.onLivingFall` cancels a fall of
+    # at most 6.0 blocks and nothing longer. Floor top is y=64; tp to y=69 is a
+    # 5.0-block fall (2 damage without a belt), tp to y=71 is a 7.0-block fall
+    # (ceil(7-3) = 4 damage), which the belt does not cancel.
+    say "heartpulse belt: the worn belt cancels a 5-block fall and not a 7-block fall"
+    heal_full
+    expect_current_health 30 "before the no-belt 5-block fall"
+    ctl command "execute in minecraft:the_end run tp @s 0.5 69 0.5" >/dev/null
+    ctl wait 60
+    expect_current_health 28 "no belt: a 5-block fall deals 2 damage"
+    heal_full
+    ctl give bhc:red_heartpulse_belt 1 >/dev/null
+    ctl wait 6
+    ctl command "execute in minecraft:the_end run tp @s 0.5 69 0.5" >/dev/null
+    ctl wait 60
+    expect_current_health 30 "red belt: the 5-block fall is cancelled (health unchanged)"
+    ctl command "execute in minecraft:the_end run tp @s 0.5 71 0.5" >/dev/null
+    ctl wait 70
+    expect_current_health 26 "red belt: a 7-block fall is not cancelled (4 damage)"
+    ctl chat "/clear @s" >/dev/null
+    ctl wait 6
+    heal_full
+    ctl give minecraft:stick 1 >/dev/null
+    ctl wait 6
+    ctl command "execute in minecraft:the_end run tp @s 0.5 69 0.5" >/dev/null
+    ctl wait 60
+    expect_current_health 28 "stick control: the same 5-block fall deals 2 damage"
+    clear_item minecraft:stick
+
+    # Frame in the same default e2e leg: the blue belt held and its live
+    # movement-speed attribute readout in chat (proves the worn modifier).
+    ctl give bhc:blue_heartpulse_belt 1 >/dev/null
+    ctl wait 6
+    select_item bhc:blue_heartpulse_belt
+    ctl command "attribute @s minecraft:movement_speed get" >/dev/null
+    ctl wait 5
+    ctl open-inventory
+    ctl wait 4
+    ctl screenshot "$SHOT_DIR/bhc-belt-inventory.png" >/dev/null \
+        || fail "cannot capture the belt inventory frame"
+    ctl close >/dev/null || true
+    ctl wait 2
+    ctl chat "/clear @s" >/dev/null
+    ctl wait 6
     ctl command "gamemode creative @s" >/dev/null
     ctl wait 4
 }
@@ -1082,4 +1225,6 @@ ctl wait 6
     || fail "the red patch survived its 20th use (damage $(held_damage)), expected it to break"
 echo "red patch: broke on the 20th use (durability 20)"
 
-echo "PASS: all twenty-one item ids are giveable and an unknown one is refused, a zombie dropped 2 configured red hearts, a cow dropped none and a warden dropped 2 red + 2 yellow + 2 blue, with gamerule mob_drops=false the same zombie death added no heart and with it true it added 2 again, one red heart smelted into one bhc:red_heart_melted at 100 ticks (not before, input consumed) and the other three tiers at their own 200/300/400 ticks while a stick made nothing, the carried recipe crafted one canister from 4 iron + 1 bone and consumed them while the empty canister added no health, every heart recipe crafted one heart from eight of its melted hearts plus any c:hearts heart (seven crafted nothing) and all six tier recipes traded nine lower melted hearts for one higher and one higher for nine lower, both relic_apple patterns crafted one bhc:relic_apple, 3 bones + a wither skeleton skull crafted 6 bhc:wither_bone and one wither bone crafted 6 bone meal, the coloured canister chain crafted red then yellow then green then blue canisters (the red step without its wither bone crafted nothing) and the soul smithing crafted one bhc:soul_heart_canister from a blue canister + totem with a heart template (a stick template crafted nothing), 1 red 22, 2 red 24, +blue 26, -blue 24, 12 red capped at 40, clear 20, 24 survived respawn + relaunch, a red heart healed exactly 20 (16 -> 36) and was consumed, a stick healed nothing, creative kept its heart, and a full-health survival use still consumed one; max health never rose from eating, a relic apple at 16/40 healed exactly 20 (16 -> 36) and was consumed with Resistance II, Strength II and Haste II at amplifier 1 and ~1200 ticks read back (a stick after effect clear healed nothing and applied nothing) and a creative relic-apple use kept the apple, with max health unchanged throughout, the starting-health tweak set the max-health base to the configured 30 (canisters adding on top to 50, the base alone reading 30 after clearing them, and the saved base persisting at 30 with the tweak off), wither skeletons dropped exactly one bhc:wither_bone at bone_drop_rate=1.0 and none at 0.0 (a zombie dropped neither extra), and a warden dropped exactly one echo shard at echo_shard_drop_rate=1.0 beside its unchanged heart table and none at 0.0, a blue heart patch healed 20 at once (18 -> 30 clamped) taking exactly 1 damage of its 50 durability with an immediate second use blocked by its cooldown, and a red patch broke on its 20th use at cooldown 0, and eating a relic apple after a hunger drain restored food to exactly 20 with saturation at the 20 cap (nutrition 20, modifier 0.8)"
+belt_leg
+
+echo "PASS: all twenty-five item ids are giveable and an unknown one is refused, a zombie dropped 2 configured red hearts, a cow dropped none and a warden dropped 2 red + 2 yellow + 2 blue, with gamerule mob_drops=false the same zombie death added no heart and with it true it added 2 again, one red heart smelted into one bhc:red_heart_melted at 100 ticks (not before, input consumed) and the other three tiers at their own 200/300/400 ticks while a stick made nothing, the carried recipe crafted one canister from 4 iron + 1 bone and consumed them while the empty canister added no health, every heart recipe crafted one heart from eight of its melted hearts plus any c:hearts heart (seven crafted nothing) and all six tier recipes traded nine lower melted hearts for one higher and one higher for nine lower, both relic_apple patterns crafted one bhc:relic_apple, 3 bones + a wither skeleton skull crafted 6 bhc:wither_bone and one wither bone crafted 6 bone meal, the coloured canister chain crafted red then yellow then green then blue canisters (the red step without its wither bone crafted nothing) and the soul smithing crafted one bhc:soul_heart_canister from a blue canister + totem with a heart template (a stick template crafted nothing), 1 red 22, 2 red 24, +blue 26, -blue 24, 12 red capped at 40, clear 20, 24 survived respawn + relaunch, a red heart healed exactly 20 (16 -> 36) and was consumed, a stick healed nothing, creative kept its heart, and a full-health survival use still consumed one; max health never rose from eating, a relic apple at 16/40 healed exactly 20 (16 -> 36) and was consumed with Resistance II, Strength II and Haste II at amplifier 1 and ~1200 ticks read back (a stick after effect clear healed nothing and applied nothing) and a creative relic-apple use kept the apple, with max health unchanged throughout, the starting-health tweak set the max-health base to the configured 30 (canisters adding on top to 50, the base alone reading 30 after clearing them, and the saved base persisting at 30 with the tweak off), wither skeletons dropped exactly one bhc:wither_bone at bone_drop_rate=1.0 and none at 0.0 (a zombie dropped neither extra), and a warden dropped exactly one echo shard at echo_shard_drop_rate=1.0 beside its unchanged heart table and none at 0.0, a blue heart patch healed 20 at once (18 -> 30 clamped) taking exactly 1 damage of its 50 durability with an immediate second use blocked by its cooldown, and a red patch broke on its 20th use at cooldown 0, and eating a relic apple after a hunger drain restored food to exactly 20 with saturation at the 20 cap (nutrition 20, modifier 0.8), and the four heartpulse belts applied HeartPulseHandler's worn modifiers (red/yellow/green/blue multipliers 1-4: movement speed +12% x multiplier, step height +0.4, jump strength +0.08 x multiplier, the highest carried tier winning with no stacking, a stick changing nothing and clearing removing them), the red belt cancelled a 5-block fall while no belt and a stick took the 2 damage and the belt did not cancel a 7-block fall (4 damage)"

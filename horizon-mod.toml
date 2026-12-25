@@ -1,6 +1,6 @@
 id = "bhc"
 name = "Baubley Heart Canisters"
-version = "0.2.12"
+version = "0.2.13"
 description = """A port of Baubley Heart Canisters for Horizon: heart canisters carried in the
 inventory raise the carrier's maximum health by two points each, capped per colour by
 heart_stack_size; the miniature hearts are eaten over 30 ticks, heal their tier's amount and are

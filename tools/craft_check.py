@@ -336,11 +336,11 @@ def main():
             return None
         return stack[0]
 
-    def smith_expect(label, template, want):
-        smith_setup([(template, 1), ("bhc:blue_heart_canister", 1), ("minecraft:totem_of_undying", 1)])
+    def smith_recipe(label, template, base, addition, want):
+        smith_setup([(template, 1), (base, 1), (addition, 1)])
         place(template, ["600"])
-        place("bhc:blue_heart_canister", ["601"])
-        place("minecraft:totem_of_undying", ["602"])
+        place(base, ["601"])
+        place(addition, ["602"])
         got = smith_result()
         print(f"{label} ->", json.dumps(got))
         if want is None:
@@ -358,9 +358,12 @@ def main():
         print("  inventory after taking it ->", json.dumps(got_counts))
         if got_counts.get(want[0], 0) != want[1]:
             failures.append(f"{label}: the inventory holds {got_counts.get(want[0], 0)} {want[0]}, expected {want[1]}")
-        for item in (template, "bhc:blue_heart_canister", "minecraft:totem_of_undying"):
+        for item in (template, base, addition):
             if got_counts.get(item, 0) != 0:
                 failures.append(f"{label}: {got_counts.get(item, 0)} {item} left, so the smithing inputs were not consumed")
+
+    def smith_expect(label, template, want):
+        smith_recipe(label, template, "bhc:blue_heart_canister", "minecraft:totem_of_undying", want)
 
     expect(
         "4 iron + 1 bone (canister.json)",
@@ -516,6 +519,67 @@ def main():
         [("bhc:heart_amulet", ["100"])],
     )
 
+    # Heartpulse belts (0.2.13): the red belt is the jar's shaped
+    # LLL/SRS/LLL recipe (L = #c:leathers, supplied by the port as
+    # minecraft:leather; S = #c:strings; R = bhc:red_heart_canister); the
+    # other three are the jar's smithing_transform recipes (template = the
+    # previous belt, base = the previous colour's canister, addition = the
+    # next colour's canister).
+    BELT_LEATHER_SLOTS = ["100", "101", "102", "106", "107", "108"]
+    expect(
+        "red_heartpulse_belt.json: 6 leather (#c:leathers), 2 string (#c:strings) and a red heart canister",
+        [
+            ("minecraft:leather", 6),
+            ("minecraft:string", 2),
+            ("bhc:red_heart_canister", 1),
+        ],
+        [
+            ("minecraft:leather", BELT_LEATHER_SLOTS),
+            ("minecraft:string", ["103", "105"]),
+            ("bhc:red_heart_canister", ["104"]),
+        ],
+        "bhc:red_heartpulse_belt",
+        1,
+        consume=["minecraft:leather", "minecraft:string", "bhc:red_heart_canister"],
+    )
+    expect_empty(
+        "red belt pattern with a stick in place of the red heart canister",
+        [("minecraft:leather", 6), ("minecraft:string", 2), ("minecraft:stick", 1)],
+        [
+            ("minecraft:leather", BELT_LEATHER_SLOTS),
+            ("minecraft:string", ["103", "105"]),
+            ("minecraft:stick", ["104"]),
+        ],
+    )
+    smith_recipe(
+        "yellow_heartpulse_belt_smithing: red belt template + red canister + yellow canister",
+        "bhc:red_heartpulse_belt",
+        "bhc:red_heart_canister",
+        "bhc:yellow_heart_canister",
+        ("bhc:yellow_heartpulse_belt", 1),
+    )
+    smith_recipe(
+        "green_heartpulse_belt_smithing: yellow belt template + yellow canister + green canister",
+        "bhc:yellow_heartpulse_belt",
+        "bhc:yellow_heart_canister",
+        "bhc:green_heart_canister",
+        ("bhc:green_heartpulse_belt", 1),
+    )
+    smith_recipe(
+        "blue_heartpulse_belt_smithing: green belt template + green canister + blue canister",
+        "bhc:green_heartpulse_belt",
+        "bhc:green_heart_canister",
+        "bhc:blue_heart_canister",
+        ("bhc:blue_heartpulse_belt", 1),
+    )
+    smith_recipe(
+        "belt smithing with a stick template crafts nothing",
+        "minecraft:stick",
+        "bhc:red_heart_canister",
+        "bhc:yellow_heart_canister",
+        None,
+    )
+
     # Leave one crafted canister in the inventory: every case above starts with
     # `clear @s`, and the caller asserts that the *crafted* item raises max
     # health, so the last grid must be the real recipe again.
@@ -546,7 +610,11 @@ def main():
         "nothing), and the soul smithing from a blue canister + totem with a "
         "heart template (a stick template crafts nothing), and all four heart-patch "
         "recipes (wool + string + heart), the soul heart crystal, and the "
-        "enchanted golden apple (8 gold blocks around an apple) "
+        "enchanted golden apple (8 gold blocks around an apple), "
+        "and the red heartpulse belt (6 leather + 2 string + a red canister, a "
+        "stick in place of the canister crafting nothing) plus the three belt "
+        "smithing upgrades (red->yellow, yellow->green, green->blue; a stick "
+        "template crafting nothing) "
         "(echo shards + amethyst + the four hearts) — every case "
         "consuming its grid/inputs"
     )

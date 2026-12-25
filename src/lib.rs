@@ -830,4 +830,61 @@ mod tests {
             assert_eq!(inv_number_to_place(slot), None, "slot {slot}");
         }
     }
+
+    #[test]
+    fn the_belt_modifiers_carry_upstreams_ids_amounts_and_operations() {
+        let speed = attribute_modifier(
+            BELT_MOVEMENT_SPEED_MODIFIER_ID,
+            belt_movement_speed_bonus(2),
+            AttributeOperation::AddMultipliedBase,
+        )
+        .expect("bhc:heartpulse_movement_speed is a valid identifier");
+        assert_eq!(
+            speed.id,
+            Identifier::parse("bhc:heartpulse_movement_speed").expect("parses")
+        );
+        assert_eq!(speed.operation, AttributeOperation::AddMultipliedBase);
+        assert!((speed.amount - 0.24).abs() < 1e-9);
+        let step = attribute_modifier(
+            BELT_STEP_HEIGHT_MODIFIER_ID,
+            belt_step_height_bonus(),
+            AttributeOperation::AddValue,
+        )
+        .expect("bhc:heartpulse_step_height is a valid identifier");
+        assert_eq!(step.operation, AttributeOperation::AddValue);
+        assert!((step.amount - 0.4).abs() < 1e-9);
+        let jump = attribute_modifier(
+            BELT_JUMP_STRENGTH_MODIFIER_ID,
+            belt_jump_strength_bonus(3),
+            AttributeOperation::AddValue,
+        )
+        .expect("bhc:heartpulse_jump_strength is a valid identifier");
+        assert_eq!(jump.operation, AttributeOperation::AddValue);
+        assert!((jump.amount - 0.24).abs() < 1e-9);
+    }
+
+    #[test]
+    fn only_a_belt_wearing_player_is_guarded_from_a_short_fall() {
+        assert!(belt_guards_fall(
+            Some(MiniHeart::Red),
+            "minecraft:player",
+            5.0
+        ));
+        assert!(belt_guards_fall(
+            Some(MiniHeart::Blue),
+            "minecraft:player",
+            6.0
+        ));
+        assert!(!belt_guards_fall(None, "minecraft:player", 5.0));
+        assert!(!belt_guards_fall(
+            Some(MiniHeart::Red),
+            "minecraft:zombie",
+            5.0
+        ));
+        assert!(!belt_guards_fall(
+            Some(MiniHeart::Red),
+            "minecraft:player",
+            7.0
+        ));
+    }
 }
