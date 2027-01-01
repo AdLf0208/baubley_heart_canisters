@@ -27,13 +27,16 @@ use std::{
 use mod_api::{
     self, ActiveEffect, AttributeModifier, AttributeOperation, ClientHost, Config as ModConfig,
     ConfigFile, ConfigKind, ConfigLoadingEvent, ConfigReloadingEvent, EquipmentSlot, GameMode,
-    GameRuleValue, Hand, Hooks, Host, HostSide, Identifier, InteractionResult, InventorySlot,
-    InventorySlotDefinition, ItemKey, ItemPart, ItemPlace, ItemResource, ItemStack, LevelReadError,
-    LivingEntityUseItemFinishEvent, LootDropsEvent, MobCategory, ModPlace, ModifierLifetime,
-    PlaceProvider, PlayerRef, PlayerTickPostEvent, RandomSource, RegisterConfigsEvent, Registrar,
-    RegistrationContext, ServerHost, Transaction, UseAnimation, UseAnimationEvent,
-    UseDurationEvent, UseItemEvent,
+    GameRuleValue, Hand, Hooks, Host, HostSide, HostTransaction, Identifier, InteractionResult,
+    ItemKey, ItemPart, ItemPlace, ItemResource, ItemStack, LevelReadError,
+    LivingEntityUseItemFinishEvent, LootDropsEvent, MenuClickedEvent, MenuClosedEvent, MenuReplace,
+    MenuSlotBacking, MobCategory, ModifierLifetime, PlaceProvider, PlayerRef, PlayerTickPostEvent,
+    RandomSource, RegisterConfigsEvent, Registrar, RegistrationContext, ServerHost, Transaction,
+    UseAnimation, UseAnimationEvent, UseDurationEvent, UseItemEvent,
 };
+
+#[cfg(not(target_arch = "wasm32"))]
+use mod_api::{InventorySlot, InventorySlotDefinition, ModPlace};
 
 pub mod runtime;
 
@@ -63,6 +66,8 @@ struct State {
     /// Keys handed to `PlaceProvider` by `InventorySlot::place`: key -> (uuid, player slot,
     /// container slot). Populated on every slot resolution/sync, so it needs no save file.
     amulet_places: HashMap<u64, (u128, i32, usize)>,
+    /// The open amulet windows: (uuid, window) -> the player slot of the amulet it shows.
+    windows: HashMap<(u128, i32), i32>,
 }
 
 impl State {
@@ -140,6 +145,12 @@ impl Hooks for Mod {
                 state: Arc::clone(&self.state),
             }),
         );
+        for amulet in [heart_amulet, soul_amulet] {
+            let state = Arc::clone(&self.state);
+            r.item_part(amulet, AmuletPart { state });
+        }
+        // Only a native mod can add slots to the inventory; the window above works everywhere.
+        #[cfg(not(target_arch = "wasm32"))]
         for index in 0..CANISTER_FOR_SLOT.len() {
             r.inventory_slot(
                 &format!("bhc:heart_slot_{index}"),
@@ -174,10 +185,26 @@ impl Hooks for Mod {
         self.read_config(event.config);
     }
 
+    /// A click in an amulet's window, which moves nothing by itself.
+    fn menu_clicked(&self, host: &mut dyn ServerHost, event: &mut MenuClickedEvent) {
+        let slot = lock(&self.state)
+            .windows
+            .get(&(event.uuid, event.window))
+            .copied();
+        if let Some(slot) = slot {
+            amulet_clicked(host, event, slot);
+        }
+    }
+
+    fn menu_closed(&self, _host: &mut dyn ServerHost, event: &mut MenuClosedEvent) {
+        lock(&self.state)
+            .windows
+            .remove(&(event.uuid, event.window));
+    }
+
     /// After each player's tick: count the canisters they carry and keep the max-health
     /// modifier in step. It runs for every player, so the LAN guest the retired bundle had to
-    /// find in the hub is covered, and re-applying every tick covers respawns and dimension
-    /// changes because the modifier is transient.
+    /// find in the hub is covered, and a respawn without the modifier gets it back.
     fn player_tick_post(&self, host: HostSide, event: &mut PlayerTickPostEvent) {
         let HostSide::Server(host) = host else {
             return;
@@ -367,8 +394,8 @@ impl ItemPart for RelicApplePart {
 
 /// One heart patch's instant use (`ItemHeartPatch.use`): heal the tier amount
 /// at once, take one damage, start the item cooldown, and break at the
-/// patch's durability unless creative. Server-side only; the client answer
-/// stays None so no prediction runs ahead of the authoritative write.
+/// patch's durability unless creative. The server decides; the client only
+/// ends its click, or it would go on to use the off hand's item as well.
 struct PatchPart {
     heart: MiniHeart,
     state: Shared,
@@ -378,7 +405,7 @@ struct PatchPart {
 impl ItemPart for PatchPart {
     fn use_item(&self, host: HostSide, event: &mut UseItemEvent<'_>) -> Option<InteractionResult> {
         let HostSide::Server(host) = host else {
-            return None;
+            return Some(InteractionResult::Consume);
         };
         let player = host.player(event.player)?;
         let living = host.living(player.entity())?;
@@ -441,8 +468,9 @@ fn carried_canisters(host: &dyn Host, player: PlayerRef) -> Option<Carried> {
 
 /// Apply (or update) this mod's max-health modifier and keep the current health the same
 /// distance below the maximum, as `updatePlayerHealth` does (`HealthModifier.java:149-182`).
-/// Replacing by id every tick is idempotent, which is what makes a respawn or a dimension
-/// change re-apply it without any state of our own.
+/// The modifier is saved with the player, as upstream's `addPermanentModifier` does. A transient
+/// one is gone when the player is loaded again: the game cuts their health to 20, and giving the
+/// canisters' share back on top healed them.
 fn apply_health(
     host: &mut dyn ServerHost,
     player: PlayerRef,
@@ -471,7 +499,17 @@ fn apply_health(
     let Some(modifier) = health_modifier(f64::from(carried.health_bonus(config))) else {
         return;
     };
-    if !living.replace_attribute_modifier(host, MAX_HEALTH, modifier, ModifierLifetime::Transient) {
+    let present = living
+        .attribute_modifiers(&*host, MAX_HEALTH)
+        .unwrap_or_default();
+    let present = present
+        .iter()
+        .find(|known| known.id == modifier.id)
+        .map_or(0.0, |known| known.amount);
+    if (present - modifier.amount).abs() < f64::EPSILON {
+        return;
+    }
+    if !living.replace_attribute_modifier(host, MAX_HEALTH, modifier, ModifierLifetime::Permanent) {
         return;
     }
     let new_max = living
@@ -557,6 +595,7 @@ fn inv_number_to_place(slot: u32) -> Option<i32> {
 
 /// A stable key for one player's amulet container slot. Re-deriving the same key on
 /// every slot sync keeps the server's advertised bindings stable.
+#[cfg(not(target_arch = "wasm32"))]
 fn slot_key(uuid: u128, inv_slot: i32, container_slot: usize) -> u64 {
     let mut x = (uuid as u64)
         ^ ((uuid >> 64) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
@@ -584,17 +623,9 @@ fn find_amulet(host: &dyn Host, player: PlayerRef) -> Option<(i32, ItemStack)> {
 fn amulet_or_carried_canisters(host: &mut dyn ServerHost, player: PlayerRef) -> Option<Carried> {
     if let Some((inv_slot, amulet)) = find_amulet(&*host, player) {
         let count = amulet_slot_count(&amulet.item().id(&*host))?;
-        let parent = Box::new(ItemPlace::PlayerSlot {
-            player: player.uuid(),
-            slot: inv_slot,
-        });
         let items: Vec<(String, u32)> = (0..count)
             .filter_map(|slot| {
-                let place = ItemPlace::Nested {
-                    parent: parent.clone(),
-                    slot,
-                };
-                let stack = place.stack(host)?;
+                let stack = canister_place(player.uuid(), inv_slot, slot).stack(host)?;
                 Some((stack.item().id(&*host), stack.count()))
             })
             .collect();
@@ -605,6 +636,123 @@ fn amulet_or_carried_canisters(host: &mut dyn ServerHost, player: PlayerRef) -> 
     carried_canisters(&*host, player)
 }
 
+/// Canister slot `slot` of the amulet in `inv_slot` of a player.
+fn canister_place(player: u128, inv_slot: i32, slot: usize) -> ItemPlace {
+    ItemPlace::Nested {
+        parent: Box::new(ItemPlace::PlayerSlot {
+            player,
+            slot: inv_slot,
+        }),
+        slot,
+    }
+}
+
+/// What the window of the amulet in `inv_slot` shows; None when no amulet lies there (any more).
+fn amulet_contents(
+    host: &mut dyn ServerHost,
+    player: u128,
+    inv_slot: i32,
+) -> Option<Vec<Option<ItemStack>>> {
+    let amulet = ItemPlace::PlayerSlot {
+        player,
+        slot: inv_slot,
+    }
+    .stack(host)?;
+    let count = amulet_slot_count(&amulet.item().id(&*host))?;
+    Some(
+        (0..count)
+            .map(|slot| canister_place(player, inv_slot, slot).stack(host))
+            .collect(),
+    )
+}
+
+/// The amulet opened by a right click ("Right click to open!"): one slot per colour.
+struct AmuletPart {
+    state: Shared,
+}
+
+#[mod_api::horizon_part]
+impl ItemPart for AmuletPart {
+    fn use_item(&self, host: HostSide, event: &mut UseItemEvent<'_>) -> Option<InteractionResult> {
+        let HostSide::Server(host) = host else {
+            return Some(InteractionResult::Consume);
+        };
+        let inv_slot = match event.hand {
+            Hand::Main => i32::try_from(host.player(event.player)?.selected_slot(&*host)?).ok()?,
+            Hand::Off => inv_number_to_place(OFF_HAND_SLOT)?,
+        };
+        let items = amulet_contents(host, event.player, inv_slot)?;
+        let title = host.hover_name_text(event.stack).ok()?;
+        let window = host
+            .open_hopper_menu(event.player, title, items, MenuReplace::CloseFirst)
+            .ok()??;
+        lock(&self.state)
+            .windows
+            .insert((event.player, window), inv_slot);
+        Some(InteractionResult::Consume)
+    }
+}
+
+/// A click on a canister moves it to the other side: out of its amulet slot into the inventory, or
+/// from the inventory into the slot of its colour, as much as fits. Any other click does nothing,
+/// so the amulet itself stays where it is while it is open.
+fn amulet_clicked(host: &mut dyn ServerHost, event: &MenuClickedEvent, inv_slot: i32) {
+    const PICKUP: i32 = 0;
+    const QUICK_MOVE: i32 = 1;
+    let Some(player) = host.player(event.uuid) else {
+        return;
+    };
+    let Some(count) = amulet_contents(host, event.uuid, inv_slot).map(|shown| shown.len()) else {
+        return;
+    };
+    let backing = usize::try_from(event.slot).ok().and_then(|slot| {
+        host.menu(event.uuid, event.window)?
+            .slot_backing(&*host, slot)
+    });
+    let from = match backing {
+        Some(MenuSlotBacking::Native(slot)) if slot < count => {
+            canister_place(event.uuid, inv_slot, slot)
+        }
+        Some(MenuSlotBacking::Player(slot)) => {
+            let Some(slot) = u32::try_from(slot).ok().and_then(inv_number_to_place) else {
+                return;
+            };
+            ItemPlace::PlayerSlot {
+                player: event.uuid,
+                slot,
+            }
+        }
+        _ => return,
+    };
+    let Some(stack) = from
+        .stack(host)
+        .filter(|_| matches!(event.mode, PICKUP | QUICK_MOVE))
+    else {
+        return;
+    };
+    let resource = ItemResource::of(&stack);
+    let _ = host.transaction(|host, tx| {
+        let moved = if let ItemPlace::Nested { .. } = from {
+            player.give_stack(host, stack.clone()).map_err(|_| ())?;
+            stack.count()
+        } else {
+            let id = stack.item().id(&*host);
+            let slot = (0..count).find(|&slot| slot_accepts(slot, &id)).ok_or(())?;
+            let to = ItemPlace::Strict(Box::new(canister_place(event.uuid, inv_slot, slot)));
+            to.insert(host, tx, &resource, stack.count())
+        };
+        // An abort takes the whole move back.
+        if moved > 0 && from.extract(host, tx, &resource, moved) == moved {
+            Ok(())
+        } else {
+            Err(())
+        }
+    });
+    if let Some(items) = amulet_contents(host, event.uuid, inv_slot) {
+        let _ = host.menu_set_items(event.uuid, event.window, items);
+    }
+}
+
 /// Resolve a mod-place key to the journaled `Nested` item place in the amulet stack.
 fn resolve_amulet_place(host: &dyn ServerHost, state: &Shared, key: u64) -> Option<ItemPlace> {
     let (uuid, inv_slot, container_slot) = lock(state).amulet_places.get(&key).copied()?;
@@ -613,13 +761,7 @@ fn resolve_amulet_place(host: &dyn ServerHost, state: &Shared, key: u64) -> Opti
         .server_players()
         .into_iter()
         .find(|player| player.uuid() == uuid)?;
-    Some(ItemPlace::Nested {
-        parent: Box::new(ItemPlace::PlayerSlot {
-            player: uuid,
-            slot: inv_slot,
-        }),
-        slot: container_slot,
-    })
+    Some(canister_place(uuid, inv_slot, container_slot))
 }
 
 /// The amulet slot's backing place: a journaled slot inside the player's amulet stack.
@@ -662,11 +804,13 @@ impl PlaceProvider for AmuletPlaceProvider {
 }
 
 /// One mod-owned survival-inventory slot of the worn amulet (`MenusRegistrar::inventory_slot`).
+#[cfg(not(target_arch = "wasm32"))]
 struct AmuletSlot {
     index: usize,
     state: Shared,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl InventorySlot for AmuletSlot {
     fn place(&self, host: &mut dyn ServerHost, player: PlayerRef) -> Option<ModPlace> {
         let (inv_slot, amulet) = find_amulet(&*host, player)?;
