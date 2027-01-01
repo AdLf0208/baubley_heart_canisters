@@ -8,8 +8,8 @@ SDK build `ee172b7b26ebc080a62d0914363e5e3c4de68c84` / horizon-mixins
 
 Carried heart canisters raise the carrier's max health: **2 health points per canister**, with
 each colour capped by `heart_stack_size` (default 10). The bonus is applied through the
-`bhc:extra_health` max-health modifier and synced to the client, and it is re-applied every
-player tick so respawns and dimension changes keep it. `config/bhc.conf` holds the cap. The
+`bhc:extra_health` max-health modifier and synced to the client. It is saved with the player, so
+loading a world changes no health, and checked every player tick, so a respawn gets it back. `config/bhc.conf` holds the cap. The
 optional starting-health tweak (off by default) sets the max-health base itself:
 `allow_starting_health_tweaks` + `starting_health` (default 20) — canister bonuses then add
 on top of that base.
@@ -50,9 +50,10 @@ II for 1200 ticks, and feeds (nutrition 20 at saturation modifier 0.8, 0.2.10).
 
 The Heart Amulet and Soul Amulet are carried too (0.2.12): the plain amulet crafts from three
 glass, two string and a heart, and the soul amulet from a heart amulet plus the soul heart crystal.
-Each is a real four- or five-slot item container whose colour canister slots appear on the survival
-inventory through Horizon's mod inventory-slot surface (`MenusRegistrar::inventory_slot`), replacing
-upstream's Curios slots and bespoke GUI. While an amulet is carried, its slots are the authority
+Each is a real four- or five-slot item container. A right click opens it, as upstream's does: a click
+on a canister moves it into the slot of its colour or back. A native build also shows the slots on
+the survival inventory through Horizon's mod inventory-slot surface
+(`MenusRegistrar::inventory_slot`), in place of upstream's Curios slots. While an amulet is carried, its slots are the authority
 for the health bonus; otherwise the main inventory (plus off-hand) stands in for them. Heartpulse
 belts, the Vitality Blade and Vigor Bow remain deferred, and the dragon's green-heart group stays
 blocked on the engine's death-drop dispatch. See
